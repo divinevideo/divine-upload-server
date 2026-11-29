@@ -1546,6 +1546,7 @@ where
 async fn read_cached_thumbnail_response(
     media_storage: &storage::MediaStorage,
     thumb_path: &str,
+    request_id: &str,
 ) -> Option<Response> {
     match media_storage.stat(thumb_path).await {
         Ok(Some(_)) => match media_storage.read_verified(thumb_path).await {
@@ -1554,6 +1555,7 @@ async fn read_cached_thumbnail_response(
             }
             Err(e) if media_storage.mode == storage::WriteMode::Gcs => {
                 warn!(
+                    request_id = %request_id,
                     thumb_path = %thumb_path,
                     error = %e,
                     "Thumbnail cache read failed; attempting regeneration"
@@ -1562,6 +1564,7 @@ async fn read_cached_thumbnail_response(
             }
             Err(e) => {
                 error!(
+                    request_id = %request_id,
                     thumb_path = %thumb_path,
                     mode = ?media_storage.mode,
                     error = %e,
@@ -1573,6 +1576,7 @@ async fn read_cached_thumbnail_response(
         Ok(None) => None,
         Err(e) if media_storage.mode == storage::WriteMode::Gcs => {
             warn!(
+                request_id = %request_id,
                 thumb_path = %thumb_path,
                 error = %e,
                 "Thumbnail cache lookup failed; attempting regeneration"
@@ -1581,6 +1585,7 @@ async fn read_cached_thumbnail_response(
         }
         Err(e) => {
             error!(
+                request_id = %request_id,
                 thumb_path = %thumb_path,
                 mode = ?media_storage.mode,
                 error = %e,
@@ -1589,6 +1594,36 @@ async fn read_cached_thumbnail_response(
             Some(StatusCode::BAD_GATEWAY.into_response())
         }
     }
+}
+
+async fn store_generated_thumbnail(
+    media_storage: &storage::MediaStorage,
+    thumb_path: &str,
+    data: &[u8],
+    request_id: &str,
+) -> Option<Response> {
+    if let Err(e) = media_storage
+        .put(thumb_path, Bytes::copy_from_slice(data), "image/jpeg", None)
+        .await
+    {
+        if media_storage.mode != storage::WriteMode::Gcs {
+            error!(
+                request_id = %request_id,
+                thumb_path = %thumb_path,
+                mode = ?media_storage.mode,
+                error = %e,
+                "Thumbnail storage write failed; returning 502"
+            );
+            return Some(StatusCode::BAD_GATEWAY.into_response());
+        }
+        warn!(
+            request_id = %request_id,
+            thumb_path = %thumb_path,
+            error = %e,
+            "Thumbnail storage failed; returning generated image without a persistence claim"
+        );
+    }
+    None
 }
 
 /// 404 for a thumbnail whose video can't be found. A request refused for a
@@ -1675,11 +1710,12 @@ async fn thumbnail_response(
     // the only caller that should reach storage is the one holding Blossom's
     // service token. Check it first: a refused caller gets the same 404 as a
     // missing video, before any cache read or generation (issue #52).
+    let request_id = request_log::correlation_id(&headers);
     match state.config.thumbnail_auth.decide(&headers) {
         thumbnail_auth::Decision::Allow => {}
         thumbnail_auth::Decision::AllowUnauthenticated(reason) => {
             info!(
-                request_id = %request_log::correlation_id(&headers),
+                request_id = %request_id,
                 reason = reason.label(),
                 "Thumbnail served without a valid service token (not yet required)"
             );
@@ -1704,13 +1740,21 @@ async fn thumbnail_response(
     let media_storage = match thumbnail_storage(&state, &hash).await {
         Ok(storage) => storage,
         Err(e) => {
-            error!(hash = %hash, error = %e, "Failed to resolve thumbnail storage; returning 502");
+            error!(
+                request_id = %request_id,
+                hash = %hash,
+                configured_mode = ?state.media_storage.mode,
+                error = %e,
+                "Failed to resolve thumbnail storage; returning 502"
+            );
             return StatusCode::BAD_GATEWAY.into_response();
         }
     };
     // First check if thumbnail already exists
     let thumb_path = format!("{}.jpg", hash);
-    if let Some(response) = read_cached_thumbnail_response(&media_storage, &thumb_path).await {
+    if let Some(response) =
+        read_cached_thumbnail_response(&media_storage, &thumb_path, &request_id).await
+    {
         return response;
     }
 
@@ -1727,7 +1771,9 @@ async fn thumbnail_response(
     };
     // Re-check after waiting so a burst for the same hash reuses the generated
     // thumbnail written by an earlier request instead of re-running ffmpeg.
-    if let Some(response) = read_cached_thumbnail_response(&media_storage, &thumb_path).await {
+    if let Some(response) =
+        read_cached_thumbnail_response(&media_storage, &thumb_path, &request_id).await
+    {
         drop(permit);
         return response;
     }
@@ -1776,21 +1822,11 @@ async fn thumbnail_response(
         };
 
     // Store the thumbnail using the original upload policy.
-    let thumb_path = format!("{}.jpg", hash);
-    if media_storage
-        .put(
-            &thumb_path,
-            Bytes::from(thumb_result.data.clone()),
-            "image/jpeg",
-            None,
-        )
-        .await
-        .is_err()
+    if let Some(response) =
+        store_generated_thumbnail(&media_storage, &thumb_path, &thumb_result.data, &request_id)
+            .await
     {
-        if media_storage.mode != storage::WriteMode::Gcs {
-            return StatusCode::BAD_GATEWAY.into_response();
-        }
-        warn!("Thumbnail storage failed; returning generated image without a persistence claim");
+        return response;
     }
 
     info!("Generated on-demand thumbnail for {}", hash);
@@ -2098,6 +2134,275 @@ mod tests {
         assert_eq!(&bytes[..], b"prior-jpeg");
         server.abort();
         drop(permits);
+    }
+
+    #[tokio::test]
+    async fn b2_thumbnail_cache_lookup_failure_logs_the_cause_before_502() {
+        use axum::response::IntoResponse;
+        let _guard = ADMISSION_TEST_MUTEX.lock().await;
+        let (capture, _log_guard) = capture_service_logs();
+        let app = Router::new().fallback(|| async { StatusCode::INTERNAL_SERVER_ERROR });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let b2 = storage::B2Store::new(
+            "test-bucket".into(),
+            "us-west-004".into(),
+            "key".into(),
+            "secret".into(),
+        )
+        .unwrap()
+        .with_endpoint(endpoint);
+        let mut state = test_state(None, 1);
+        Arc::get_mut(&mut state).unwrap().media_storage =
+            storage::MediaStorage::new(storage::WriteMode::B2, None, String::new(), Some(b2))
+                .unwrap();
+        let hash = "a".repeat(64);
+        let thumb_path = format!("{hash}.jpg");
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            request_log::REQUEST_ID_HEADER,
+            "edge-lookup-502".parse().unwrap(),
+        );
+
+        let response =
+            super::handle_thumbnail_generate(State(state), axum::extract::Path(hash), headers)
+                .await
+                .into_response();
+
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let logs = capture.contents();
+        let line = logs
+            .lines()
+            .find(|line| line.contains("Thumbnail cache lookup failed; returning 502"))
+            .unwrap_or_else(|| panic!("no lookup 502 log line in: {logs}"));
+        for expected in [
+            "request_id",
+            "edge-lookup-502",
+            "thumb_path",
+            thumb_path.as_str(),
+            "mode",
+            "B2",
+            "B2 request failed with HTTP 500",
+        ] {
+            assert!(line.contains(expected), "missing {expected:?} in: {line}");
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn b2_thumbnail_cache_read_failure_logs_the_cause_before_502() {
+        use axum::{http::Method, response::IntoResponse};
+        let _guard = ADMISSION_TEST_MUTEX.lock().await;
+        let (capture, _log_guard) = capture_service_logs();
+        let app = Router::new().fallback(|method: Method| async move {
+            if method == Method::HEAD {
+                (
+                    StatusCode::OK,
+                    [
+                        ("x-amz-version-id", "v1"),
+                        ("content-length", "10"),
+                        ("content-type", "image/jpeg"),
+                    ],
+                )
+                    .into_response()
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let b2 = storage::B2Store::new(
+            "test-bucket".into(),
+            "us-west-004".into(),
+            "key".into(),
+            "secret".into(),
+        )
+        .unwrap()
+        .with_endpoint(endpoint);
+        let mut state = test_state(None, 1);
+        Arc::get_mut(&mut state).unwrap().media_storage =
+            storage::MediaStorage::new(storage::WriteMode::B2, None, String::new(), Some(b2))
+                .unwrap();
+        let hash = "a".repeat(64);
+        let thumb_path = format!("{hash}.jpg");
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            request_log::REQUEST_ID_HEADER,
+            "edge-read-502".parse().unwrap(),
+        );
+
+        let response =
+            super::handle_thumbnail_generate(State(state), axum::extract::Path(hash), headers)
+                .await
+                .into_response();
+
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let logs = capture.contents();
+        let line = logs
+            .lines()
+            .find(|line| line.contains("Thumbnail cache read failed; returning 502"))
+            .unwrap_or_else(|| panic!("no cache read 502 log line in: {logs}"));
+        for expected in [
+            "request_id",
+            "edge-read-502",
+            "thumb_path",
+            thumb_path.as_str(),
+            "mode",
+            "B2",
+            "B2 request failed with HTTP 500",
+        ] {
+            assert!(line.contains(expected), "missing {expected:?} in: {line}");
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn thumbnail_storage_resolution_failure_logs_configured_mode_before_502() {
+        use axum::response::IntoResponse;
+        let _guard = ADMISSION_TEST_MUTEX.lock().await;
+        let (capture, _log_guard) = capture_service_logs();
+        let app = Router::new().fallback(|| async { StatusCode::INTERNAL_SERVER_ERROR });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut state = test_state(None, 1);
+        Arc::get_mut(&mut state).unwrap().media_storage = storage::MediaStorage::new(
+            storage::WriteMode::Gcs,
+            Some(GcsClient::new(
+                ClientConfig {
+                    storage_endpoint: endpoint,
+                    ..Default::default()
+                }
+                .anonymous(),
+            )),
+            "test-bucket".into(),
+            None,
+        )
+        .unwrap();
+        let hash = "a".repeat(64);
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            request_log::REQUEST_ID_HEADER,
+            "edge-resolve-502".parse().unwrap(),
+        );
+
+        let response = super::handle_thumbnail_generate(
+            State(state),
+            axum::extract::Path(hash.clone()),
+            headers,
+        )
+        .await
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let logs = capture.contents();
+        let line = logs
+            .lines()
+            .find(|line| line.contains("Failed to resolve thumbnail storage; returning 502"))
+            .unwrap_or_else(|| panic!("no storage resolution 502 log line in: {logs}"));
+        for expected in [
+            "request_id",
+            "edge-resolve-502",
+            "hash",
+            hash.as_str(),
+            "configured_mode",
+            "Gcs",
+            "B2-primary admission lookup failed",
+        ] {
+            assert!(line.contains(expected), "missing {expected:?} in: {line}");
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn generated_thumbnail_write_failure_logs_cause_before_502_and_gcs_warn() {
+        let (capture, _log_guard) = capture_service_logs();
+        let app = Router::new().fallback(|| async { StatusCode::INTERNAL_SERVER_ERROR });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let b2 = storage::B2Store::new(
+            "test-bucket".into(),
+            "us-west-004".into(),
+            "key".into(),
+            "secret".into(),
+        )
+        .unwrap()
+        .with_endpoint(endpoint.clone());
+        let b2_storage =
+            storage::MediaStorage::new(storage::WriteMode::B2, None, String::new(), Some(b2))
+                .unwrap();
+        let thumb_path = format!("{}.jpg", "a".repeat(64));
+
+        let b2_response =
+            super::store_generated_thumbnail(&b2_storage, &thumb_path, b"jpeg", "edge-write-502")
+                .await
+                .expect("non-GCS write failure should return 502 response");
+        assert_eq!(b2_response.status(), StatusCode::BAD_GATEWAY);
+
+        let gcs_storage = storage::MediaStorage::new(
+            storage::WriteMode::Gcs,
+            Some(GcsClient::new(
+                ClientConfig {
+                    storage_endpoint: endpoint,
+                    ..Default::default()
+                }
+                .anonymous(),
+            )),
+            "test-bucket".into(),
+            None,
+        )
+        .unwrap();
+        let gcs_response =
+            super::store_generated_thumbnail(&gcs_storage, &thumb_path, b"jpeg", "edge-write-gcs")
+                .await;
+        assert!(gcs_response.is_none(), "GCS write failure should warn only");
+
+        let logs = capture.contents();
+        let err_line = logs
+            .lines()
+            .find(|line| line.contains("Thumbnail storage write failed; returning 502"))
+            .unwrap_or_else(|| panic!("no write 502 log line in: {logs}"));
+        for expected in [
+            "request_id",
+            "edge-write-502",
+            "thumb_path",
+            thumb_path.as_str(),
+            "mode",
+            "B2",
+            "B2 request failed with HTTP 500",
+        ] {
+            assert!(
+                err_line.contains(expected),
+                "missing {expected:?} in: {err_line}"
+            );
+        }
+
+        let warn_line = logs
+            .lines()
+            .find(|line| {
+                line.contains(
+                    "Thumbnail storage failed; returning generated image without a persistence claim",
+                )
+            })
+            .unwrap_or_else(|| panic!("no GCS write warn log line in: {logs}"));
+        for expected in [
+            "request_id",
+            "edge-write-gcs",
+            "thumb_path",
+            thumb_path.as_str(),
+            "GCS metadata request failed",
+        ] {
+            assert!(
+                warn_line.contains(expected),
+                "missing {expected:?} in: {warn_line}"
+            );
+        }
+
+        server.abort();
     }
 
     /// Storage stub that serves a stored `<hash>.jpg` and counts every request,
