@@ -10,12 +10,16 @@ on:
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   # A newer commit on a pull request cancels the older run, because only the
-  # latest result matters there. Other runs are left to finish, so a second
-  # merge to main cannot stop a run partway through pushing image tags or
-  # sending the GitOps request. Runs in a group go one at a time and GitHub
-  # keeps a single waiting run: a third push cancels the waiting one before it
-  # starts. A run that main has moved past still fails its own source check,
-  # and one already pushing still moves `latest` until the next run finishes.
+  # latest result matters there. Other runs are left to finish once started,
+  # so a second merge to main cannot stop a run partway through pushing image
+  # tags or sending the GitOps request.
+  #
+  # Limits: runs in a group go one at a time and GitHub keeps a single waiting
+  # run. A later arrival cancels the waiting run before it starts, and arrival
+  # order can differ from push order, so the cancelled run can be the current
+  # main tip. Rerun it in that case. The three tags are still pushed one by
+  # one, and a superseded run that is already pushing leaves `latest` on its
+  # image until a newer run publishes.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:

@@ -95,9 +95,14 @@ or serving image. Complete those checks using the private runbook.
   dispatch can also fail receiver validation; inspect its run, not just the
   sender summary. Never weaken receiver checks or production approval to retry.
 - A newer main push does not cancel a main run that has already started; it
-  waits for that run. Only one run can wait, so a further push replaces the
-  waiting run, which is cancelled without publishing. A started run that main
-  has moved past fails its source check unless it is already past that check.
+  waits for that run. Only one run can wait: a run that arrives later replaces
+  the waiting one, which is cancelled without publishing. GitHub does not
+  guarantee that runs arrive in push order, so the cancelled run can be the
+  current main tip. Rerun that cancelled run to publish it.
+- A started run checks the main tip twice, before publishing and again before
+  dispatch, and fails whichever check main has already moved past. A superseded
+  run that passed the first check still pushes its tags, and `latest` stays on
+  its image until a newer run publishes.
 - `workflow_dispatch` on `main` repeats **Verify only**, in a separate concurrency
   group from push runs, so it cannot cancel publication/promotion. Rerunning the
   original current-main push is the promotion recovery path; arbitrary refs and
