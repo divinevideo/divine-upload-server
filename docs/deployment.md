@@ -99,10 +99,13 @@ or serving image. Complete those checks using the private runbook.
   the waiting one, which is cancelled without publishing. GitHub does not
   guarantee that runs arrive in push order, so the cancelled run can be the
   current main tip. Rerun that cancelled run to publish it.
-- A started run checks the main tip twice, before publishing and again before
-  dispatch, and fails whichever check main has already moved past. A superseded
-  run that passed the first check still pushes its tags, and `latest` stays on
-  its image until a newer run publishes.
+- A started run checks the main tip before publishing. When the promotion job
+  runs, it checks the tip again before dispatch. Each check fails if main has
+  already moved past the run. A superseded run that passed the publish check
+  still pushes its tags, `latest` included.
+- The three tags are pushed one by one. After a failed, cancelled, or
+  superseded publish, check the registry to see where each tag points; the run
+  result alone does not say.
 - `workflow_dispatch` on `main` repeats **Verify only**, in a separate concurrency
   group from push runs, so it cannot cancel publication/promotion. Rerunning the
   original current-main push is the promotion recovery path; arbitrary refs and

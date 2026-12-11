@@ -18,8 +18,9 @@ concurrency:
   # run. A later arrival cancels the waiting run before it starts, and arrival
   # order can differ from push order, so the cancelled run can be the current
   # main tip. Rerun it in that case. The three tags are still pushed one by
-  # one, and a superseded run that is already pushing leaves `latest` on its
-  # image until a newer run publishes.
+  # one, and a superseded run that is already pushing still moves `latest`.
+  # After a failed, cancelled, or superseded publish, check the registry to
+  # see where each tag points. The run result alone does not say.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
