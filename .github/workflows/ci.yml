@@ -9,7 +9,19 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+  # A newer commit on a pull request cancels the older run, because only the
+  # latest result matters there. Other runs are left to finish once started,
+  # so a second merge to main cannot stop a run partway through pushing image
+  # tags or sending the GitOps request.
+  #
+  # Limits: runs in a group go one at a time and GitHub keeps a single waiting
+  # run. A later arrival cancels the waiting run before it starts, and arrival
+  # order can differ from push order, so the cancelled run can be the current
+  # main tip. Rerun it in that case. The three tags are still pushed one by
+  # one, and a superseded run that is already pushing still moves `latest`.
+  # After a failed, cancelled, or superseded publish, check the registry to
+  # see where each tag points. The run result alone does not say.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
