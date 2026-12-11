@@ -9,7 +9,14 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+  # A newer commit on a pull request cancels the older run, because only the
+  # latest result matters there. Other runs are left to finish, so a second
+  # merge to main cannot stop a run partway through pushing image tags or
+  # sending the GitOps request. Runs in a group go one at a time and GitHub
+  # keeps a single waiting run: a third push cancels the waiting one before it
+  # starts. A run that main has moved past still fails its own source check,
+  # and one already pushing still moves `latest` until the next run finishes.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
