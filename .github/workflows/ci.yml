@@ -80,6 +80,10 @@ jobs:
       - name: Run clippy
         run: cargo clippy --all-targets -- -D warnings
 
+      # Thumbnail route tests run a real extraction, as the production image does.
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+
       - name: Run Rust tests
         run: cargo test --all
 
