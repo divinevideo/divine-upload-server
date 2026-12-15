@@ -1783,12 +1783,17 @@ async fn thumbnail_response(
     };
     // Re-check after waiting so a burst for the same hash reuses the generated
     // thumbnail written by an earlier request instead of re-running ffmpeg.
-    match read_cached_thumbnail_response(&media_storage, &thumb_path, &request_id).await {
-        CachedThumbnail::Respond(response) => {
-            drop(permit);
-            return response;
+    // Skip it when the first check found a copy nobody will store over: no
+    // request can make it readable, and reading it again would hold this slot
+    // through another slow B2 read.
+    if store {
+        match read_cached_thumbnail_response(&media_storage, &thumb_path, &request_id).await {
+            CachedThumbnail::Respond(response) => {
+                drop(permit);
+                return response;
+            }
+            ref cached => store &= may_store_regenerated(media_storage.mode, cached),
         }
-        ref cached => store &= may_store_regenerated(media_storage.mode, cached),
     }
     // Download the original blob, or fall back to the best available HLS transport stream.
     let (video_data, source_object) = match download_best_available_media_bytes(
@@ -2246,9 +2251,10 @@ mod tests {
                 .unwrap();
         let thumb_path = format!("{}.jpg", "a".repeat(64));
 
-        // The object exists but cannot be read back, as when its write record
-        // was left unfinished. Regenerating serves the viewer a thumbnail
-        // instead of a 502 that would repeat on every later request.
+        // The object exists but cannot be read back. Regenerating serves the
+        // viewer a thumbnail instead of a 502, which for a copy that stays
+        // unreadable (such as a B2-primary copy whose write record was left
+        // unfinished) would repeat on every later request.
         let response = super::read_cached_thumbnail_response(
             &state.media_storage,
             &thumb_path,
@@ -2301,8 +2307,11 @@ mod tests {
         std::fs::read(path).unwrap()
     }
 
-    #[tokio::test]
-    async fn dual_mode_unreadable_thumbnail_is_served_without_any_provider_write() {
+    /// Runs two thumbnail requests in dual mode where GCS holds the JPEG that
+    /// regeneration produces but B2 has no copy, so the stored thumbnail
+    /// cannot be verified. The first `hidden_lookups` GCS lookups of the JPEG
+    /// report it missing. Returns the (GCS, B2) write counts.
+    async fn dual_mode_unreadable_thumbnail_writes(hidden_lookups: usize) -> (usize, usize) {
         use axum::{
             body::Bytes as BodyBytes,
             http::{Method, Uri},
@@ -2316,6 +2325,7 @@ mod tests {
         // attempt would get past GCS and reach B2.
         let stored = Arc::new(crate::thumbnail::extract_thumbnail(&video).unwrap().data);
         let gcs_writes = Arc::new(AtomicUsize::new(0));
+        let jpeg_lookups = Arc::new(AtomicUsize::new(0));
         let b2_writes = Arc::new(AtomicUsize::new(0));
 
         // GCS holds the original video and a stored JPEG; B2 has no copy of
@@ -2324,11 +2334,13 @@ mod tests {
             let video = video.clone();
             let stored = stored.clone();
             let gcs_writes = gcs_writes.clone();
+            let jpeg_lookups = jpeg_lookups.clone();
             let hash = hash.clone();
             move |method: Method, uri: Uri, _body: BodyBytes| {
                 let video = video.clone();
                 let stored = stored.clone();
                 let gcs_writes = gcs_writes.clone();
+                let jpeg_lookups = jpeg_lookups.clone();
                 let hash = hash.clone();
                 async move {
                     let path = uri.path().to_string();
@@ -2339,6 +2351,15 @@ mod tests {
                     }
                     let (size, content_type, body): (usize, &str, Vec<u8>) =
                         if path.ends_with(&format!("{hash}.jpg")) {
+                            if !media
+                                && jpeg_lookups.fetch_add(1, Ordering::SeqCst) < hidden_lookups
+                            {
+                                return (
+                                    StatusCode::NOT_FOUND,
+                                    Json(serde_json::json!({"error":{"code":404,"message":"missing","errors":[]}})),
+                                )
+                                    .into_response();
+                            }
                             (stored.len(), "image/jpeg", stored.to_vec())
                         } else if path.ends_with(&hash) {
                             (video.len(), "video/mp4", video.to_vec())
@@ -2417,18 +2438,24 @@ mod tests {
                 "expected a regenerated JPEG"
             );
         }
-        assert_eq!(
-            b2_writes.load(Ordering::SeqCst),
-            0,
-            "no B2 write may be issued"
-        );
-        assert_eq!(
-            gcs_writes.load(Ordering::SeqCst),
-            0,
-            "no GCS write may be issued"
-        );
         gcs_server.abort();
         b2_server.abort();
+        (
+            gcs_writes.load(Ordering::SeqCst),
+            b2_writes.load(Ordering::SeqCst),
+        )
+    }
+
+    #[tokio::test]
+    async fn dual_mode_unreadable_thumbnail_is_served_without_any_provider_write() {
+        assert_eq!(dual_mode_unreadable_thumbnail_writes(0).await, (0, 0));
+    }
+
+    #[tokio::test]
+    async fn thumbnail_found_unreadable_on_the_second_check_is_not_stored() {
+        // The first lookup misses, so the request takes a slot; the re-check
+        // then finds a copy that cannot be verified, which must not be written.
+        assert_eq!(dual_mode_unreadable_thumbnail_writes(1).await, (0, 0));
     }
 
     #[test]
