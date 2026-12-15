@@ -268,12 +268,19 @@ timeouts discard the temporary spool without beginning a provider write.
 B2 control requests have a 120-second total deadline. Object GETs have a
 120-second response-header deadline and a 30-second body stall deadline that
 resets on progress, not a 120-second whole-object download budget. Verification
-of a large object can therefore continue while bytes arrive. Busy resumable
+of a large object can therefore continue while bytes arrive. A B2 HEAD or GET
+whose connection fails is retried once after 250 ms; a timeout is not retried,
+and PUT, POST and DELETE requests are never repeated. Busy resumable
 session locks return 503 with `Retry-After: 5` rather than a server-error verdict.
-GCS on-demand thumbnails preserve best-effort regeneration and return generated
-JPEG bytes when persistence fails; that response does not claim a stored copy.
-B2 and dual thumbnail failures remain explicit rather than claiming verified
-persistence across destinations.
+On-demand thumbnails in every storage mode use best-effort regeneration and
+return generated JPEG bytes when persistence fails; that response does not claim
+a stored copy. A stored thumbnail that cannot be read back, such as one whose B2
+write record is unfinished, is regenerated rather than returned as a 502.
+The admission record still decides whether the new bytes may be stored, so a
+pending record keeps refusing the write until it is reconciled, and each
+uncached request for that thumbnail repeats the extraction. A failed cache
+lookup in B2 or dual mode still returns 502, so a provider outage does not fill
+every thumbnail slot with regeneration work.
 
 Database transport failures terminate the process so its supervisor restarts
 connections and workers. Run the service under a restart supervisor (as in the
