@@ -7,6 +7,11 @@ use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, time::Duration};
 use time::OffsetDateTime;
 
+/// Pause before retrying a read whose connection failed.
+const READ_RETRY_DELAY: Duration = Duration::from_millis(250);
+/// Time allowed for response headers, shared by every attempt of a request.
+const RESPONSE_DEADLINE: Duration = Duration::from_secs(120);
+
 /// The endpoint is derived from the region. Redirects are disabled so credentials
 /// are never forwarded to a provider-selected host. Secrets are not Debug.
 #[derive(Clone)]
@@ -183,6 +188,58 @@ impl B2Store {
         content_type: Option<&str>,
         owner: Option<&str>,
     ) -> Result<Response> {
+        // A GET reads bytes that already exist, so one connection failure
+        // that is not a timeout is retried rather than failing the request
+        // (and, while verifying a just-written object, leaving its write
+        // record unfinished). A failed GET always ends in an error, never in
+        // "not found", so retrying one cannot lead to a write. HEAD is not
+        // retried: its 404 can decide that a write happens, and a failed
+        // lookup is sometimes the only thing stopping a second write after
+        // an earlier one whose outcome is unknown. Writes are never repeated.
+        // Both attempts share one response deadline, so a retry never holds
+        // a request longer than a single attempt could.
+        let attempts = if method == Method::GET { 2 } else { 1 };
+        let deadline = tokio::time::Instant::now() + RESPONSE_DEADLINE;
+        for attempt in 1..=attempts {
+            match self
+                .send_signed(
+                    method.clone(),
+                    key,
+                    query,
+                    body.clone(),
+                    content_type,
+                    owner,
+                    deadline,
+                )
+                .await?
+            {
+                Ok(response) => return Ok(response),
+                Err(error)
+                    if attempt < attempts
+                        && !error.is_timeout()
+                        && tokio::time::Instant::now() + READ_RETRY_DELAY < deadline =>
+                {
+                    tokio::time::sleep(READ_RETRY_DELAY).await
+                }
+                Err(_) => break,
+            }
+        }
+        bail!("B2 transport failure; write outcome may require reconciliation")
+    }
+    /// Sign and send one request. The outer error covers invalid input and
+    /// the shared response-header deadline; the inner one is a transport
+    /// failure, including the clients' own connect and request timeouts.
+    #[allow(clippy::too_many_arguments)]
+    async fn send_signed(
+        &self,
+        method: Method,
+        key: &str,
+        query: &str,
+        body: Bytes,
+        content_type: Option<&str>,
+        owner: Option<&str>,
+        deadline: tokio::time::Instant,
+    ) -> Result<std::result::Result<Response, reqwest::Error>> {
         if key.is_empty() || key.split('/').any(|s| s == "." || s == "..") {
             bail!("Invalid B2 object key");
         }
@@ -249,10 +306,9 @@ impl B2Store {
         }
         // GET bodies use a per-chunk stall deadline, not a whole-object deadline.
         // Headers and control requests still have a bounded response wait.
-        tokio::time::timeout(Duration::from_secs(120), req.body(body).send())
+        tokio::time::timeout_at(deadline, req.body(body).send())
             .await
-            .map_err(|_| anyhow!("B2 response headers timed out"))?
-            .map_err(|_| anyhow!("B2 transport failure; write outcome may require reconciliation"))
+            .map_err(|_| anyhow!("B2 response headers timed out"))
     }
     pub async fn stat(&self, key: &str) -> Result<Option<StoredObject>> {
         self.stat_at(key, None).await
@@ -887,6 +943,210 @@ mod signing_tests {
         assert_eq!(error.to_string(), "B2 body stalled");
         server.abort();
     }
+    /// Raw HTTP stub that closes a connection without answering whenever
+    /// `drop(method, nth_request_for_that_method)` is true and otherwise
+    /// answers 404. It counts requests per method, so a test can tell a
+    /// retried request from one sent exactly once.
+    async fn dropping_b2_stub(
+        drop: fn(&str, usize) -> bool,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::<
+            String,
+            usize,
+        >::new()));
+        let counts = seen.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let counts = counts.clone();
+                tokio::spawn(async move {
+                    let mut buffer = vec![0u8; 8192];
+                    let read = socket.read(&mut buffer).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buffer[..read]);
+                    let method = request.split(' ').next().unwrap_or_default().to_string();
+                    let seen = {
+                        let mut counts = counts.lock().unwrap();
+                        let count = counts.entry(method.clone()).or_default();
+                        *count += 1;
+                        *count
+                    };
+                    if drop(&method, seen) {
+                        // Close without answering: the client sees a transport failure.
+                        return;
+                    }
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                        )
+                        .await;
+                });
+            }
+        });
+        (endpoint, seen, server)
+    }
+
+    fn stub_store(endpoint: String) -> B2Store {
+        B2Store::new(
+            "test-bucket".into(),
+            "us-west-004".into(),
+            "key".into(),
+            "secret".into(),
+        )
+        .unwrap()
+        .with_endpoint(endpoint)
+    }
+
+    #[tokio::test]
+    async fn pre_write_lookup_is_not_retried_after_an_uncertain_write() {
+        // Every PUT loses its response, so its outcome is unknown. The third
+        // HEAD, the second write's existence check, loses its connection.
+        let (endpoint, seen, server) =
+            dropping_b2_stub(|method, nth| method == "PUT" || (method == "HEAD" && nth == 3)).await;
+        let store = stub_store(endpoint);
+        let jpeg = || Bytes::from_static(b"jpeg");
+
+        // First write: HEAD 404, PUT lost, reconciliation HEAD 404.
+        assert!(store
+            .put("thumb.jpg", jpeg(), "image/jpeg", None)
+            .await
+            .is_err());
+        // Second write: its existence check fails, so it must not write.
+        let error = store
+            .put("thumb.jpg", jpeg(), "image/jpeg", None)
+            .await
+            .unwrap_err();
+
+        assert!(
+            error.to_string().contains("B2 transport failure"),
+            "unexpected error: {error}"
+        );
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.get("PUT").copied(), Some(1), "second PUT was issued");
+        assert_eq!(seen.get("HEAD").copied(), Some(3));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn verification_read_retries_one_transport_failure() {
+        let (endpoint, seen, server) =
+            dropping_b2_stub(|method, nth| method == "GET" && nth == 1).await;
+        let store = stub_store(endpoint);
+        let reference = store.reference("thumb.jpg", "v1".into());
+
+        // The stub answers 404 once it stops dropping; the point is the retry.
+        let error = store
+            .verify(&reference, &Bytes::from_static(b"jpeg"))
+            .await
+            .unwrap_err();
+
+        assert!(
+            !error.to_string().contains("B2 transport failure"),
+            "retried GET should reach the stub's answer: {error}"
+        );
+        assert_eq!(seen.lock().unwrap().get("GET").copied(), Some(2));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn read_gives_up_after_one_retry() {
+        let (endpoint, seen, server) = dropping_b2_stub(|method, _| method == "GET").await;
+        let store = stub_store(endpoint);
+        let reference = store.reference("thumb.jpg", "v1".into());
+
+        let error = store.read(&reference).await.unwrap_err();
+
+        assert!(
+            error.to_string().contains("B2 transport failure"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(seen.lock().unwrap().get("GET").copied(), Some(2));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn lookup_is_never_retried() {
+        // A HEAD 404 can decide that a write happens, so a lookup whose
+        // connection fails must fail rather than be retried into a 404.
+        let (endpoint, seen, server) =
+            dropping_b2_stub(|method, nth| method == "HEAD" && nth == 1).await;
+        let store = stub_store(endpoint);
+
+        let error = store.stat("thumb.jpg").await.unwrap_err();
+
+        assert!(
+            error.to_string().contains("B2 transport failure"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(seen.lock().unwrap().get("HEAD").copied(), Some(1));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn read_does_not_retry_a_timeout() {
+        use tokio::io::AsyncReadExt;
+        // A server that accepts and reads the request but never answers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let connections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = connections.clone();
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buffer = vec![0u8; 8192];
+                let _ = socket.read(&mut buffer).await;
+                held.push(socket);
+            }
+        });
+        let mut store = stub_store(endpoint);
+        // GET uses the read client; give it a short timeout so the test is fast.
+        store.read_client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(300))
+            .build()
+            .unwrap();
+        let reference = store.reference("thumb.jpg", "v1".into());
+
+        let started = std::time::Instant::now();
+        let error = store.read(&reference).await.unwrap_err();
+
+        assert!(
+            error.to_string().contains("B2 transport failure"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn write_request_is_never_retried_after_a_transport_failure() {
+        let (endpoint, seen, server) = dropping_b2_stub(|method, _| method == "PUT").await;
+        let store = stub_store(endpoint);
+
+        let error = store
+            .put("thumb.jpg", Bytes::from_static(b"jpeg"), "image/jpeg", None)
+            .await
+            .unwrap_err();
+
+        assert!(
+            error.to_string().contains("B2 write outcome unresolved")
+                || error.to_string().contains("B2 transport failure"),
+            "unexpected error: {error}"
+        );
+        // One PUT only: a repeated write could commit a second version whose
+        // outcome nobody recorded.
+        assert_eq!(seen.lock().unwrap().get("PUT").copied(), Some(1));
+        server.abort();
+    }
+
     #[test]
     fn aws_published_s3_get_signature_matches() {
         // AWS's published GET Object known-answer vector, using its public example key:
