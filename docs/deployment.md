@@ -269,18 +269,25 @@ B2 control requests have a 120-second total deadline. Object GETs have a
 120-second response-header deadline and a 30-second body stall deadline that
 resets on progress, not a 120-second whole-object download budget. Verification
 of a large object can therefore continue while bytes arrive. A B2 HEAD or GET
-whose connection fails is retried once after 250 ms; a timeout is not retried,
-and PUT, POST and DELETE requests are never repeated. Busy resumable
+whose connection fails for a reason other than a timeout is retried once after
+250 ms, within the same 120-second response deadline as the first attempt. PUT,
+POST and DELETE requests are never repeated. Busy resumable
 session locks return 503 with `Retry-After: 5` rather than a server-error verdict.
+
 On-demand thumbnails in every storage mode use best-effort regeneration and
 return generated JPEG bytes when persistence fails; that response does not claim
-a stored copy. A stored thumbnail that cannot be read back, such as one whose B2
-write record is unfinished, is regenerated rather than returned as a 502.
-The admission record still decides whether the new bytes may be stored, so a
-pending record keeps refusing the write until it is reconciled, and each
-uncached request for that thumbnail repeats the extraction. A failed cache
-lookup in B2 or dual mode still returns 502, so a provider outage does not fill
-every thumbnail slot with regeneration work.
+a stored copy. When a stored thumbnail exists but cannot be read back, such as a
+B2-primary copy whose write record is unfinished or a dual-mode copy missing
+from B2, it is regenerated rather than returned as a 502. In B2, dual and
+B2-primary modes that regenerated image is served without being stored, because
+reads never repair storage: the existing copy may belong to a write whose
+outcome is unknown, and a new write could commit a second version. GCS mode
+keeps storing it. Until such a copy is reconciled, each request that reaches
+this service for it repeats the extraction, and concurrent requests for the
+same thumbnail each run their own. A failed cache lookup in B2 or B2-primary
+mode still returns 502. Dual mode looks thumbnails up in GCS, so during a B2
+outage its cached thumbnails fail verification and are regenerated, which uses
+thumbnail slots.
 
 Database transport failures terminate the process so its supervisor restarts
 connections and workers. Run the service under a restart supervisor (as in the

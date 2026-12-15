@@ -1543,21 +1543,30 @@ where
         .and_then(|res| res)
 }
 
+/// What the cache check found for a thumbnail request.
+enum CachedThumbnail {
+    /// Answer the request with this response: the cached image or a 502.
+    Respond(Response),
+    /// No stored copy exists; generate one and store it.
+    Missing,
+    /// A stored copy exists but cannot be served. Generate one to serve.
+    Unreadable,
+}
+
 async fn read_cached_thumbnail_response(
     media_storage: &storage::MediaStorage,
     thumb_path: &str,
     request_id: &str,
-) -> Option<Response> {
+) -> CachedThumbnail {
     match media_storage.stat(thumb_path).await {
         Ok(Some(_)) => match media_storage.read_verified(thumb_path).await {
-            Ok(data) => {
-                Some((StatusCode::OK, [(header::CONTENT_TYPE, "image/jpeg")], data).into_response())
-            }
+            Ok(data) => CachedThumbnail::Respond(
+                (StatusCode::OK, [(header::CONTENT_TYPE, "image/jpeg")], data).into_response(),
+            ),
             // The stored copy exists but cannot be served, for example because
             // its B2 write record was left unfinished. That state does not clear
             // by itself, so a 502 here would repeat for every later request.
-            // Regenerate instead; the write path's admission fence still decides
-            // whether the new bytes may be stored.
+            // Regenerate instead.
             Err(e) => {
                 warn!(
                     request_id = %request_id,
@@ -1566,10 +1575,10 @@ async fn read_cached_thumbnail_response(
                     error = %e,
                     "Thumbnail cache read failed; attempting regeneration"
                 );
-                None
+                CachedThumbnail::Unreadable
             }
         },
-        Ok(None) => None,
+        Ok(None) => CachedThumbnail::Missing,
         Err(e) if media_storage.mode == storage::WriteMode::Gcs => {
             warn!(
                 request_id = %request_id,
@@ -1577,7 +1586,7 @@ async fn read_cached_thumbnail_response(
                 error = %e,
                 "Thumbnail cache lookup failed; attempting regeneration"
             );
-            None
+            CachedThumbnail::Missing
         }
         Err(e) => {
             error!(
@@ -1587,9 +1596,18 @@ async fn read_cached_thumbnail_response(
                 error = %e,
                 "Thumbnail cache lookup failed; returning 502"
             );
-            Some(StatusCode::BAD_GATEWAY.into_response())
+            CachedThumbnail::Respond(StatusCode::BAD_GATEWAY.into_response())
         }
     }
+}
+
+/// Whether a thumbnail regenerated after this cache result may be written.
+/// GCS mode keeps its long-standing overwrite. In B2 and dual modes an
+/// existing copy that cannot be read may belong to a write whose outcome is
+/// still unknown, and reads never repair storage, so the regenerated image is
+/// served without being stored rather than risking a second provider write.
+fn may_store_regenerated(mode: storage::WriteMode, cached: &CachedThumbnail) -> bool {
+    !matches!(cached, CachedThumbnail::Unreadable) || mode == storage::WriteMode::Gcs
 }
 
 /// Store a generated thumbnail using the original upload policy. A failed
@@ -1744,11 +1762,11 @@ async fn thumbnail_response(
     };
     // First check if thumbnail already exists
     let thumb_path = format!("{}.jpg", hash);
-    if let Some(response) =
-        read_cached_thumbnail_response(&media_storage, &thumb_path, &request_id).await
-    {
-        return response;
-    }
+    let cached = read_cached_thumbnail_response(&media_storage, &thumb_path, &request_id).await;
+    let mut store = match cached {
+        CachedThumbnail::Respond(response) => return response,
+        ref cached => may_store_regenerated(media_storage.mode, cached),
+    };
 
     // Cache hits do not occupy expensive thumbnail generation admission.
     let permit = match resources::acquire_thumbnail().await {
@@ -1763,11 +1781,12 @@ async fn thumbnail_response(
     };
     // Re-check after waiting so a burst for the same hash reuses the generated
     // thumbnail written by an earlier request instead of re-running ffmpeg.
-    if let Some(response) =
-        read_cached_thumbnail_response(&media_storage, &thumb_path, &request_id).await
-    {
-        drop(permit);
-        return response;
+    match read_cached_thumbnail_response(&media_storage, &thumb_path, &request_id).await {
+        CachedThumbnail::Respond(response) => {
+            drop(permit);
+            return response;
+        }
+        ref cached => store &= may_store_regenerated(media_storage.mode, cached),
     }
     // Download the original blob, or fall back to the best available HLS transport stream.
     let (video_data, source_object) = match download_best_available_media_bytes(
@@ -1813,8 +1832,19 @@ async fn thumbnail_response(
             }
         };
 
-    // Store the thumbnail using the original upload policy.
-    store_generated_thumbnail(&media_storage, &thumb_path, &thumb_result.data, &request_id).await;
+    // Store the thumbnail using the original upload policy, unless an existing
+    // copy could not be read and storing could repeat an uncertain write.
+    if store {
+        store_generated_thumbnail(&media_storage, &thumb_path, &thumb_result.data, &request_id)
+            .await;
+    } else {
+        warn!(
+            request_id = %request_id,
+            thumb_path = %thumb_path,
+            mode = ?media_storage.mode,
+            "Serving regenerated thumbnail without storing it; the existing copy is unreadable"
+        );
+    }
 
     info!("Generated on-demand thumbnail for {}", hash);
 
@@ -2224,7 +2254,10 @@ mod tests {
         )
         .await;
 
-        assert!(response.is_none(), "unreadable cache should regenerate");
+        assert!(
+            matches!(response, super::CachedThumbnail::Unreadable),
+            "unreadable cache should regenerate"
+        );
         let logs = capture.contents();
         let line = logs
             .lines()
@@ -2242,6 +2275,177 @@ mod tests {
             assert!(line.contains(expected), "missing {expected:?} in: {line}");
         }
         server.abort();
+    }
+
+    /// A tiny real MP4, so the thumbnail route can run its ffmpeg extraction.
+    fn synthetic_test_video() -> Vec<u8> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.mp4");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=64x64:rate=1:duration=1",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&path)
+            .status()
+            .expect("ffmpeg is required for thumbnail route tests");
+        assert!(status.success(), "ffmpeg could not build the test video");
+        std::fs::read(path).unwrap()
+    }
+
+    #[tokio::test]
+    async fn dual_mode_unreadable_thumbnail_is_served_without_any_provider_write() {
+        use axum::{
+            body::Bytes as BodyBytes,
+            http::{Method, Uri},
+            response::IntoResponse,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _guard = ADMISSION_TEST_MUTEX.lock().await;
+        let hash = "c".repeat(64);
+        let video = Arc::new(synthetic_test_video());
+        // GCS already holds exactly the JPEG regeneration produces, so a write
+        // attempt would get past GCS and reach B2.
+        let stored = Arc::new(crate::thumbnail::extract_thumbnail(&video).unwrap().data);
+        let gcs_writes = Arc::new(AtomicUsize::new(0));
+        let b2_writes = Arc::new(AtomicUsize::new(0));
+
+        // GCS holds the original video and a stored JPEG; B2 has no copy of
+        // the JPEG and fails every write, like a PUT whose outcome is unknown.
+        let gcs_app = Router::new().fallback({
+            let video = video.clone();
+            let stored = stored.clone();
+            let gcs_writes = gcs_writes.clone();
+            let hash = hash.clone();
+            move |method: Method, uri: Uri, _body: BodyBytes| {
+                let video = video.clone();
+                let stored = stored.clone();
+                let gcs_writes = gcs_writes.clone();
+                let hash = hash.clone();
+                async move {
+                    let path = uri.path().to_string();
+                    let media = uri.query().unwrap_or_default().contains("alt=media");
+                    if method != Method::GET {
+                        gcs_writes.fetch_add(1, Ordering::SeqCst);
+                        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                    }
+                    let (size, content_type, body): (usize, &str, Vec<u8>) =
+                        if path.ends_with(&format!("{hash}.jpg")) {
+                            (stored.len(), "image/jpeg", stored.to_vec())
+                        } else if path.ends_with(&hash) {
+                            (video.len(), "video/mp4", video.to_vec())
+                        } else {
+                            return (
+                                StatusCode::NOT_FOUND,
+                                Json(serde_json::json!({"error":{"code":404,"message":"missing","errors":[]}})),
+                            )
+                                .into_response();
+                        };
+                    if media {
+                        return body.into_response();
+                    }
+                    Json(serde_json::json!({"name":"fixture","bucket":"test-bucket","generation":"1","metageneration":"1","selfLink":"test","mediaLink":"test","etag":"test","id":"test","size":size.to_string(),"contentType":content_type})).into_response()
+                }
+            }
+        });
+        let b2_app = Router::new().fallback({
+            let b2_writes = b2_writes.clone();
+            move |method: Method| {
+                let b2_writes = b2_writes.clone();
+                async move {
+                    if method == Method::PUT || method == Method::POST {
+                        b2_writes.fetch_add(1, Ordering::SeqCst);
+                        return StatusCode::BAD_GATEWAY;
+                    }
+                    StatusCode::NOT_FOUND
+                }
+            }
+        });
+        let gcs_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gcs_endpoint = format!("http://{}", gcs_listener.local_addr().unwrap());
+        let gcs_server =
+            tokio::spawn(async move { axum::serve(gcs_listener, gcs_app).await.unwrap() });
+        let b2_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b2_endpoint = format!("http://{}", b2_listener.local_addr().unwrap());
+        let b2_server =
+            tokio::spawn(async move { axum::serve(b2_listener, b2_app).await.unwrap() });
+        let b2 = storage::B2Store::new(
+            "test-bucket".into(),
+            "us-west-004".into(),
+            "key".into(),
+            "secret".into(),
+        )
+        .unwrap()
+        .with_endpoint(b2_endpoint);
+        let mut state = test_state(None, 1);
+        Arc::get_mut(&mut state).unwrap().media_storage = storage::MediaStorage::new(
+            storage::WriteMode::Dual,
+            Some(GcsClient::new(
+                ClientConfig {
+                    storage_endpoint: gcs_endpoint,
+                    ..Default::default()
+                }
+                .anonymous(),
+            )),
+            "test-bucket".into(),
+            Some(b2),
+        )
+        .unwrap();
+
+        for _ in 0..2 {
+            let response = super::handle_thumbnail_generate(
+                State(state.clone()),
+                axum::extract::Path(hash.clone()),
+                axum::http::HeaderMap::new(),
+            )
+            .await
+            .into_response();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), 10 * 1024 * 1024)
+                .await
+                .unwrap();
+            assert!(
+                bytes.starts_with(&[0xFF, 0xD8]),
+                "expected a regenerated JPEG"
+            );
+        }
+        assert_eq!(
+            b2_writes.load(Ordering::SeqCst),
+            0,
+            "no B2 write may be issued"
+        );
+        assert_eq!(
+            gcs_writes.load(Ordering::SeqCst),
+            0,
+            "no GCS write may be issued"
+        );
+        gcs_server.abort();
+        b2_server.abort();
+    }
+
+    #[test]
+    fn only_gcs_mode_stores_a_thumbnail_regenerated_over_an_unreadable_copy() {
+        use super::{may_store_regenerated, CachedThumbnail};
+        use storage::WriteMode;
+        for mode in [
+            WriteMode::Gcs,
+            WriteMode::B2,
+            WriteMode::Dual,
+            WriteMode::B2Primary,
+        ] {
+            assert!(may_store_regenerated(mode, &CachedThumbnail::Missing));
+            assert_eq!(
+                may_store_regenerated(mode, &CachedThumbnail::Unreadable),
+                mode == WriteMode::Gcs,
+                "{mode:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2303,7 +2507,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn generated_thumbnail_write_failure_still_serves_the_image_in_every_mode() {
+    async fn generated_thumbnail_write_failure_still_serves_the_image_in_b2_and_gcs_modes() {
         let (capture, _log_guard) = capture_service_logs();
         let app = Router::new().fallback(|| async { StatusCode::INTERNAL_SERVER_ERROR });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -9,6 +9,8 @@ use time::OffsetDateTime;
 
 /// Pause before retrying a read whose connection failed.
 const READ_RETRY_DELAY: Duration = Duration::from_millis(250);
+/// Time allowed for response headers, shared by every attempt of a request.
+const RESPONSE_DEADLINE: Duration = Duration::from_secs(120);
 
 /// The endpoint is derived from the region. Redirects are disabled so credentials
 /// are never forwarded to a provider-selected host. Secrets are not Debug.
@@ -186,16 +188,18 @@ impl B2Store {
         content_type: Option<&str>,
         owner: Option<&str>,
     ) -> Result<Response> {
-        // Reads change nothing, so one brief connection failure is retried
-        // rather than failing the request (and, during a write, leaving its
-        // record unfinished). Writes are never repeated: a second PUT could
-        // commit a version whose outcome nobody recorded. A timeout is not
-        // retried either, so a slow B2 cannot hold a request twice as long.
+        // Reads change nothing, so one connection failure that is not a
+        // timeout is retried rather than failing the request (and, during a
+        // write, leaving its record unfinished). Writes are never repeated: a
+        // second PUT could commit a version whose outcome nobody recorded.
+        // Every attempt shares one response deadline, so a retry never makes
+        // a slow B2 hold the request longer than a single attempt could.
         let attempts = if matches!(method, Method::GET | Method::HEAD) {
             2
         } else {
             1
         };
+        let deadline = tokio::time::Instant::now() + RESPONSE_DEADLINE;
         for attempt in 1..=attempts {
             match self
                 .send_signed(
@@ -205,18 +209,27 @@ impl B2Store {
                     body.clone(),
                     content_type,
                     owner,
+                    deadline,
                 )
                 .await?
             {
                 Ok(response) => return Ok(response),
-                Err(_) if attempt < attempts => tokio::time::sleep(READ_RETRY_DELAY).await,
+                Err(error)
+                    if attempt < attempts
+                        && !error.is_timeout()
+                        && tokio::time::Instant::now() + READ_RETRY_DELAY < deadline =>
+                {
+                    tokio::time::sleep(READ_RETRY_DELAY).await
+                }
                 Err(_) => break,
             }
         }
         bail!("B2 transport failure; write outcome may require reconciliation")
     }
     /// Sign and send one request. The outer error covers invalid input and
-    /// the response-header deadline; the inner one is a transport failure.
+    /// the shared response-header deadline; the inner one is a transport
+    /// failure, including the clients' own connect and request timeouts.
+    #[allow(clippy::too_many_arguments)]
     async fn send_signed(
         &self,
         method: Method,
@@ -225,6 +238,7 @@ impl B2Store {
         body: Bytes,
         content_type: Option<&str>,
         owner: Option<&str>,
+        deadline: tokio::time::Instant,
     ) -> Result<std::result::Result<Response, reqwest::Error>> {
         if key.is_empty() || key.split('/').any(|s| s == "." || s == "..") {
             bail!("Invalid B2 object key");
@@ -292,7 +306,7 @@ impl B2Store {
         }
         // GET bodies use a per-chunk stall deadline, not a whole-object deadline.
         // Headers and control requests still have a bounded response wait.
-        tokio::time::timeout(Duration::from_secs(120), req.body(body).send())
+        tokio::time::timeout_at(deadline, req.body(body).send())
             .await
             .map_err(|_| anyhow!("B2 response headers timed out"))
     }
@@ -1013,6 +1027,43 @@ mod signing_tests {
             "unexpected error: {error}"
         );
         assert_eq!(seen.lock().unwrap().get("HEAD").copied(), Some(2));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn read_only_request_does_not_retry_a_timeout() {
+        use tokio::io::AsyncReadExt;
+        // A server that accepts and reads the request but never answers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let connections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = connections.clone();
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buffer = vec![0u8; 8192];
+                let _ = socket.read(&mut buffer).await;
+                held.push(socket);
+            }
+        });
+        let mut store = stub_store(endpoint);
+        // HEAD uses the control client; shorten its timeout so the test is fast.
+        store.client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(300))
+            .build()
+            .unwrap();
+
+        let started = std::time::Instant::now();
+        let error = store.stat("thumb.jpg").await.unwrap_err();
+
+        assert!(
+            error.to_string().contains("B2 transport failure"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(started.elapsed() < Duration::from_secs(2));
         server.abort();
     }
 
