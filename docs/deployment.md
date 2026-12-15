@@ -270,8 +270,9 @@ B2 control requests have a 120-second total deadline. Object GETs have a
 resets on progress, not a 120-second whole-object download budget. Verification
 of a large object can therefore continue while bytes arrive. A B2 HEAD or GET
 whose connection fails for a reason other than a timeout is retried once after
-250 ms, within the same 120-second response deadline as the first attempt. PUT,
-POST and DELETE requests are never repeated. Busy resumable
+250 ms, within the same 120-second response deadline as the first attempt. The
+existence check that decides whether a write is issued is never retried, and
+PUT, POST and DELETE requests are never repeated. Busy resumable
 session locks return 503 with `Retry-After: 5` rather than a server-error verdict.
 
 On-demand thumbnails in every storage mode use best-effort regeneration and
@@ -282,7 +283,8 @@ from B2, it is regenerated rather than returned as a 502. In B2, dual and
 B2-primary modes that regenerated image is served without being stored, because
 reads never repair storage: the existing copy may belong to a write whose
 outcome is unknown, and a new write could commit a second version. GCS mode
-keeps storing it. Until such a copy is reconciled, each request that reaches
+keeps its existing store attempt, which verifies an existing object and only
+creates an absent one, so it never replaces the unreadable copy. Until such a copy is reconciled, each request that reaches
 this service for it repeats the extraction, and concurrent requests for the
 same thumbnail each run their own. A failed cache lookup in B2 or B2-primary
 mode still returns 502. Dual mode looks thumbnails up in GCS, so during a B2

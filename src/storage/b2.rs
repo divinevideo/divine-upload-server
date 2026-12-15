@@ -12,6 +12,13 @@ const READ_RETRY_DELAY: Duration = Duration::from_millis(250);
 /// Time allowed for response headers, shared by every attempt of a request.
 const RESPONSE_DEADLINE: Duration = Duration::from_secs(120);
 
+/// Whether a read may be retried once after a connection failure.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadRetry {
+    Once,
+    Never,
+}
+
 /// The endpoint is derived from the region. Redirects are disabled so credentials
 /// are never forwarded to a provider-selected host. Secrets are not Debug.
 #[derive(Clone)]
@@ -173,10 +180,32 @@ impl B2Store {
         content_type: Option<&str>,
         owner: Option<&str>,
     ) -> Result<Response> {
+        self.request_with(
+            method,
+            key,
+            version,
+            body,
+            content_type,
+            owner,
+            ReadRetry::Once,
+        )
+        .await
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn request_with(
+        &self,
+        method: Method,
+        key: &str,
+        version: Option<&str>,
+        body: Bytes,
+        content_type: Option<&str>,
+        owner: Option<&str>,
+        retry: ReadRetry,
+    ) -> Result<Response> {
         let query = version
             .map(|v| format!("versionId={}", encode(v)))
             .unwrap_or_default();
-        self.request_query(method, key, &query, body, content_type, owner)
+        self.request_query_with(method, key, &query, body, content_type, owner, retry)
             .await
     }
     async fn request_query(
@@ -188,13 +217,35 @@ impl B2Store {
         content_type: Option<&str>,
         owner: Option<&str>,
     ) -> Result<Response> {
+        self.request_query_with(
+            method,
+            key,
+            query,
+            body,
+            content_type,
+            owner,
+            ReadRetry::Once,
+        )
+        .await
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn request_query_with(
+        &self,
+        method: Method,
+        key: &str,
+        query: &str,
+        body: Bytes,
+        content_type: Option<&str>,
+        owner: Option<&str>,
+        retry: ReadRetry,
+    ) -> Result<Response> {
         // Reads change nothing, so one connection failure that is not a
         // timeout is retried rather than failing the request (and, during a
         // write, leaving its record unfinished). Writes are never repeated: a
         // second PUT could commit a version whose outcome nobody recorded.
         // Every attempt shares one response deadline, so a retry never makes
         // a slow B2 hold the request longer than a single attempt could.
-        let attempts = if matches!(method, Method::GET | Method::HEAD) {
+        let attempts = if retry == ReadRetry::Once && matches!(method, Method::GET | Method::HEAD) {
             2
         } else {
             1
@@ -313,6 +364,13 @@ impl B2Store {
     pub async fn stat(&self, key: &str) -> Result<Option<StoredObject>> {
         self.stat_at(key, None).await
     }
+    /// Existence check that decides whether a write is issued. It is never
+    /// retried: legacy B2 writes have no admission fence, so after an
+    /// uncertain earlier PUT a failed lookup is the only thing stopping a
+    /// second one, and a retry that returns 404 would let it through.
+    async fn stat_before_write(&self, key: &str) -> Result<Option<StoredObject>> {
+        self.stat_at_with(key, None, ReadRetry::Never).await
+    }
     pub(super) async fn stat_reference(
         &self,
         reference: &ObjectRef,
@@ -329,14 +387,24 @@ impl B2Store {
         key: &str,
         expected_version: Option<&str>,
     ) -> Result<Option<StoredObject>> {
+        self.stat_at_with(key, expected_version, ReadRetry::Once)
+            .await
+    }
+    async fn stat_at_with(
+        &self,
+        key: &str,
+        expected_version: Option<&str>,
+        retry: ReadRetry,
+    ) -> Result<Option<StoredObject>> {
         let response = self
-            .request(
+            .request_with(
                 Method::HEAD,
                 key,
                 expected_version,
                 Bytes::new(),
                 None,
                 None,
+                retry,
             )
             .await?;
         if response.status() == StatusCode::NOT_FOUND {
@@ -418,7 +486,7 @@ impl B2Store {
         owner: Option<&str>,
         admission: Option<&super::primary::Admission>,
     ) -> Result<(ObjectRef, bool)> {
-        if let Some(o) = self.stat(key).await? {
+        if let Some(o) = self.stat_before_write(key).await? {
             if let Some(a) = admission {
                 a.acknowledged(&o.reference).await?;
             }
@@ -603,7 +671,7 @@ impl B2Store {
     ) -> Result<(ObjectRef, bool)> {
         use tokio::io::AsyncReadExt;
         let size = tokio::fs::metadata(path).await?.len();
-        if let Some(existing) = self.stat(key).await? {
+        if let Some(existing) = self.stat_before_write(key).await? {
             if let Some(a) = admission {
                 a.acknowledged(&existing.reference).await?;
             }
@@ -943,12 +1011,12 @@ mod signing_tests {
         assert_eq!(error.to_string(), "B2 body stalled");
         server.abort();
     }
-    /// Raw HTTP stub that drops the first `drop_first` connections for the
-    /// given method before answering, and counts connections per method, so
-    /// a test can tell a retried request from one sent exactly once.
+    /// Raw HTTP stub that closes a connection without answering whenever
+    /// `drop(method, nth_request_for_that_method)` is true and otherwise
+    /// answers 404. It counts requests per method, so a test can tell a
+    /// retried request from one sent exactly once.
     async fn dropping_b2_stub(
-        drop_method: &'static str,
-        drop_first: usize,
+        drop: fn(&str, usize) -> bool,
     ) -> (
         String,
         std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
@@ -977,7 +1045,7 @@ mod signing_tests {
                         *count += 1;
                         *count
                     };
-                    if method == drop_method && seen <= drop_first {
+                    if drop(&method, seen) {
                         // Close without answering: the client sees a transport failure.
                         return;
                     }
@@ -1005,7 +1073,8 @@ mod signing_tests {
 
     #[tokio::test]
     async fn read_only_request_retries_one_transport_failure() {
-        let (endpoint, seen, server) = dropping_b2_stub("HEAD", 1).await;
+        let (endpoint, seen, server) =
+            dropping_b2_stub(|method, nth| method == "HEAD" && nth == 1).await;
         let store = stub_store(endpoint);
 
         let stat = store.stat("thumb.jpg").await;
@@ -1017,7 +1086,7 @@ mod signing_tests {
 
     #[tokio::test]
     async fn read_only_request_gives_up_after_one_retry() {
-        let (endpoint, seen, server) = dropping_b2_stub("HEAD", usize::MAX).await;
+        let (endpoint, seen, server) = dropping_b2_stub(|method, _| method == "HEAD").await;
         let store = stub_store(endpoint);
 
         let error = store.stat("thumb.jpg").await.unwrap_err();
@@ -1068,8 +1137,52 @@ mod signing_tests {
     }
 
     #[tokio::test]
+    async fn verification_read_retries_one_transport_failure() {
+        let (endpoint, seen, server) =
+            dropping_b2_stub(|method, nth| method == "GET" && nth == 1).await;
+        let store = stub_store(endpoint);
+        let reference = store.reference("thumb.jpg", "v1".into());
+
+        // The stub answers 404 once it stops dropping; the point is the retry.
+        let _ = store.read(&reference).await;
+
+        assert_eq!(seen.lock().unwrap().get("GET").copied(), Some(2));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn pre_write_lookup_is_not_retried_after_an_uncertain_write() {
+        // Every PUT loses its response, so its outcome is unknown. The third
+        // HEAD, the second write's existence check, loses its connection.
+        let (endpoint, seen, server) =
+            dropping_b2_stub(|method, nth| method == "PUT" || (method == "HEAD" && nth == 3)).await;
+        let store = stub_store(endpoint);
+        let jpeg = || Bytes::from_static(b"jpeg");
+
+        // First write: HEAD 404, PUT lost, reconciliation HEAD 404.
+        assert!(store
+            .put("thumb.jpg", jpeg(), "image/jpeg", None)
+            .await
+            .is_err());
+        // Second write: its existence check fails, so it must not write.
+        let error = store
+            .put("thumb.jpg", jpeg(), "image/jpeg", None)
+            .await
+            .unwrap_err();
+
+        assert!(
+            error.to_string().contains("B2 transport failure"),
+            "unexpected error: {error}"
+        );
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.get("PUT").copied(), Some(1), "second PUT was issued");
+        assert_eq!(seen.get("HEAD").copied(), Some(3));
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn write_request_is_never_retried_after_a_transport_failure() {
-        let (endpoint, seen, server) = dropping_b2_stub("PUT", usize::MAX).await;
+        let (endpoint, seen, server) = dropping_b2_stub(|method, _| method == "PUT").await;
         let store = stub_store(endpoint);
 
         let error = store

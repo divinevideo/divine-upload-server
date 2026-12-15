@@ -1602,10 +1602,12 @@ async fn read_cached_thumbnail_response(
 }
 
 /// Whether a thumbnail regenerated after this cache result may be written.
-/// GCS mode keeps its long-standing overwrite. In B2 and dual modes an
-/// existing copy that cannot be read may belong to a write whose outcome is
-/// still unknown, and reads never repair storage, so the regenerated image is
-/// served without being stored rather than risking a second provider write.
+/// GCS mode keeps its existing store attempt, which compares against an
+/// existing object and only creates one that is absent, so it never replaces
+/// a stored copy. In B2, dual and B2-primary modes an existing copy that
+/// cannot be read may belong to a write whose outcome is still unknown, and
+/// reads never repair storage, so the regenerated image is served without
+/// being stored rather than risking a second provider write.
 fn may_store_regenerated(mode: storage::WriteMode, cached: &CachedThumbnail) -> bool {
     !matches!(cached, CachedThumbnail::Unreadable) || mode == storage::WriteMode::Gcs
 }
