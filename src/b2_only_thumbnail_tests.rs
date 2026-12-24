@@ -470,3 +470,19 @@ async fn completed_b2_only_thumbnail_record_does_not_gain_a_backup() {
         .iter()
         .any(|w| !w.contains("__resumable")));
 }
+
+#[tokio::test]
+async fn unrecorded_thumbnail_write_returns_its_pinned_b2_version() {
+    let f = Fixture::new().await;
+    let thumb = format!("{}.jpg", "a".repeat(64));
+    let written = f
+        .storage
+        .put_derivative(&thumb, Bytes::from_static(b"stored"), "image/jpeg")
+        .await
+        .unwrap();
+    assert!(written.newly_stored);
+    assert_eq!(written.objects.len(), 1);
+    assert_eq!(written.objects[0].provider, StorageProvider::B2);
+    assert_eq!(written.objects[0].key, thumb);
+    assert_eq!(written.objects[0].version.as_deref(), Some("b2-version-1"));
+}

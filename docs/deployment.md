@@ -284,9 +284,10 @@ from B2, it is regenerated rather than returned as a 502. In B2, dual and
 B2-primary modes that regenerated image is served without being stored, because
 reads never repair storage: the existing copy may belong to a write whose
 outcome is unknown, and a new write could commit a second version. A thumbnail
-that is absent from B2 and has no write record is different: B2-primary mode
-stores it in B2 without a record, so concurrent requests can each commit a valid
-version. GCS mode
+that is absent from B2 and has no write record is different: without a
+coordination database, B2-primary mode stores it in B2 without a record. A
+concurrent request, or a retry after a lost response, can then commit another
+valid version. GCS mode
 keeps its existing store attempt, which verifies an existing object and only
 creates an absent one, so it never replaces the unreadable copy.
 

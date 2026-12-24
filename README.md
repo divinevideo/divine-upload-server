@@ -351,6 +351,7 @@ service for each one it has not cached.
 - **With `COORDINATION_DATABASE_URL` set,** thumbnails keep the admission record
   and the backup policy of the original. An upload there may need a receipt that
   names both copies, and all writers must share one record for it to finish.
+  None of the GCS writes above are saved there.
 - **Thumbnails that already have an admission record** keep following it, but
   gain no new GCS copy. A completed one is served from its recorded B2 version.
   One whose B2 write has an unknown outcome is regenerated and served, not
@@ -359,8 +360,9 @@ service for each one it has not cached.
   the thumbnail.
 - **There is no recorded digest** for a new thumbnail. Reads check its length but
   cannot detect same-size corruption, and serve the latest B2 version.
-- **Two requests that generate the same thumbnail at once** can each write a B2
-  version. The latest is served, and either is a valid thumbnail.
+- **More than one B2 version** can exist, after two requests generate the same
+  thumbnail at once or a write whose response was lost is tried again. The
+  latest is served, and each is a valid thumbnail.
 
 An older image with backups enabled does not accept a thumbnail that has no GCS
 copy: it regenerates and serves the image on each request that reaches it.
@@ -467,8 +469,8 @@ This conservative policy also holds a received provider error or a failed read
 of an acknowledged version pending; it does not automatically classify errors
 as safe to reissue. No operator reconciliation command ships in this change.
 Before activation, assign an operator and an authorized reconciliation procedure
-for original records and for the `<hash>.jpg` records that older releases
-created. A post-issuance failure can otherwise keep that key unavailable.
+for original records and for `<hash>.jpg` records, which come from older
+releases or from a deployment with a coordination database. A post-issuance failure can otherwise keep that key unavailable.
 
 Direct, mirror and on-demand policy selection checks accepted state before either
 legacy or outbox handling: a validated GCS primary record pins its provider set;
