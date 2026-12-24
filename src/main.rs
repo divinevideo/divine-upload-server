@@ -18,6 +18,8 @@ mod thumbnail_auth;
 mod video_processing;
 
 #[cfg(test)]
+mod b2_only_thumbnail_tests;
+#[cfg(test)]
 mod video_processing_tests;
 
 use anyhow::{anyhow, Result};
@@ -1385,7 +1387,9 @@ async fn extract_and_upload_thumbnail(
     };
     let sha256 = hex::encode(Sha256::digest(&bytes));
     let size = bytes.len() as u64;
-    let written = client.put(&thumb_path, bytes, "image/jpeg", None).await?;
+    let written = client
+        .put_derivative(&thumb_path, bytes, "image/jpeg")
+        .await?;
     Ok(StoredThumbnail {
         url: format!("{}/{}.jpg", cdn_base_url, hash),
         verified: outbox::VerifiedThumbnail {
@@ -1559,7 +1563,7 @@ async fn read_cached_thumbnail_response(
     request_id: &str,
 ) -> CachedThumbnail {
     match media_storage.stat(thumb_path).await {
-        Ok(Some(_)) => match media_storage.read_verified(thumb_path).await {
+        Ok(Some(_)) => match media_storage.read_derivative(thumb_path).await {
             Ok(data) => CachedThumbnail::Respond(
                 (StatusCode::OK, [(header::CONTENT_TYPE, "image/jpeg")], data).into_response(),
             ),
@@ -1625,7 +1629,7 @@ async fn store_generated_thumbnail(
     request_id: &str,
 ) {
     if let Err(e) = media_storage
-        .put(thumb_path, Bytes::copy_from_slice(data), "image/jpeg", None)
+        .put_derivative(thumb_path, Bytes::copy_from_slice(data), "image/jpeg")
         .await
     {
         warn!(
@@ -2036,7 +2040,8 @@ mod tests {
 
     use crate::storage;
 
-    static ADMISSION_TEST_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    pub(crate) static ADMISSION_TEST_MUTEX: tokio::sync::Mutex<()> =
+        tokio::sync::Mutex::const_new(());
 
     #[test]
     fn unauthenticated_migration_owner_is_not_registration_authority() {
@@ -2286,7 +2291,7 @@ mod tests {
     }
 
     /// A tiny real MP4, so the thumbnail route can run its ffmpeg extraction.
-    fn synthetic_test_video() -> Vec<u8> {
+    pub(crate) fn synthetic_test_video() -> Vec<u8> {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("clip.mp4");
         let status = std::process::Command::new("ffmpeg")

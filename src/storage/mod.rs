@@ -469,6 +469,50 @@ impl MediaStorage {
         }
         Ok(())
     }
+    /// Storage policy for media that can be regenerated from its original,
+    /// such as thumbnails. In B2-primary mode it never needs a GCS backup.
+    fn for_derivatives(&self) -> Self {
+        let mut storage = self.clone();
+        if storage.mode == WriteMode::B2Primary {
+            storage.gcs_backup_enabled = false;
+        }
+        storage
+    }
+    /// `read_verified` for a derivative. A B2-primary copy that has a write
+    /// record is still checked against it; one without a record is read as is.
+    pub(crate) async fn read_derivative(&self, key: &str) -> Result<Bytes> {
+        self.for_derivatives().read_verified(key).await
+    }
+    /// Store a derivative. In B2-primary mode this writes B2 only and creates
+    /// no GCS write record: the record exists to recover an upload that cannot
+    /// be repeated, and a derivative can simply be generated again. A key that
+    /// already has a record keeps following it, so a write whose outcome is
+    /// still unknown is not issued twice.
+    ///
+    /// With a coordination database, an upload may need a receipt naming both
+    /// thumbnail copies. Every writer then keeps using the shared record;
+    /// otherwise an unrecorded copy could conflict with that upload's record
+    /// and leave it unable to finish.
+    pub(crate) async fn put_derivative(
+        &self,
+        key: &str,
+        bytes: Bytes,
+        content_type: &str,
+    ) -> Result<WriteResult> {
+        if self.mode != WriteMode::B2Primary || self.coordination_url().await.is_some() {
+            return self.put(key, bytes, content_type, None).await;
+        }
+        if !primary::exists(self, key).await? {
+            let (reference, newly_stored) = self.b2()?.put(key, bytes, content_type, None).await?;
+            return Ok(WriteResult {
+                objects: vec![reference],
+                newly_stored,
+            });
+        }
+        self.for_derivatives()
+            .put(key, bytes, content_type, None)
+            .await
+    }
     pub async fn put(
         &self,
         key: &str,
