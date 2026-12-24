@@ -18,6 +18,8 @@ mod thumbnail_auth;
 mod video_processing;
 
 #[cfg(test)]
+mod b2_only_thumbnail_tests;
+#[cfg(test)]
 mod video_processing_tests;
 
 use anyhow::{anyhow, Result};
@@ -1025,6 +1027,7 @@ async fn process_upload(
             &sha256_hash,
             all_bytes.clone(),
             Some(permit.clone()),
+            thumbnail_finalization.is_some(),
         )
         .await
         {
@@ -1362,12 +1365,16 @@ struct StoredThumbnail {
 }
 
 /// Extract or reuse a thumbnail, verifying every recorded destination.
+/// `receipt_required` is set when the upload's outbox contract will check the
+/// thumbnail against the same destinations as the original; that contract
+/// keeps the original's copy policy instead of the derivative one.
 async fn extract_and_upload_thumbnail(
     client: &storage::MediaStorage,
     cdn_base_url: &str,
     hash: &str,
     video_data: Bytes,
     upload_permit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    receipt_required: bool,
 ) -> Result<StoredThumbnail> {
     let thumb_path = format!("{}.jpg", hash);
     let bytes = if client.stat(&thumb_path).await?.is_some() {
@@ -1385,7 +1392,13 @@ async fn extract_and_upload_thumbnail(
     };
     let sha256 = hex::encode(Sha256::digest(&bytes));
     let size = bytes.len() as u64;
-    let written = client.put(&thumb_path, bytes, "image/jpeg", None).await?;
+    let written = if receipt_required {
+        client.put(&thumb_path, bytes, "image/jpeg", None).await?
+    } else {
+        client
+            .put_derivative(&thumb_path, bytes, "image/jpeg")
+            .await?
+    };
     Ok(StoredThumbnail {
         url: format!("{}/{}.jpg", cdn_base_url, hash),
         verified: outbox::VerifiedThumbnail {
@@ -1559,7 +1572,7 @@ async fn read_cached_thumbnail_response(
     request_id: &str,
 ) -> CachedThumbnail {
     match media_storage.stat(thumb_path).await {
-        Ok(Some(_)) => match media_storage.read_verified(thumb_path).await {
+        Ok(Some(_)) => match media_storage.read_derivative(thumb_path).await {
             Ok(data) => CachedThumbnail::Respond(
                 (StatusCode::OK, [(header::CONTENT_TYPE, "image/jpeg")], data).into_response(),
             ),
@@ -1625,7 +1638,7 @@ async fn store_generated_thumbnail(
     request_id: &str,
 ) {
     if let Err(e) = media_storage
-        .put(thumb_path, Bytes::copy_from_slice(data), "image/jpeg", None)
+        .put_derivative(thumb_path, Bytes::copy_from_slice(data), "image/jpeg")
         .await
     {
         warn!(
@@ -2036,7 +2049,8 @@ mod tests {
 
     use crate::storage;
 
-    static ADMISSION_TEST_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    pub(crate) static ADMISSION_TEST_MUTEX: tokio::sync::Mutex<()> =
+        tokio::sync::Mutex::const_new(());
 
     #[test]
     fn unauthenticated_migration_owner_is_not_registration_authority() {
@@ -2286,7 +2300,7 @@ mod tests {
     }
 
     /// A tiny real MP4, so the thumbnail route can run its ffmpeg extraction.
-    fn synthetic_test_video() -> Vec<u8> {
+    pub(crate) fn synthetic_test_video() -> Vec<u8> {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("clip.mp4");
         let status = std::process::Command::new("ffmpeg")
@@ -3479,6 +3493,7 @@ mod tests {
             "hash",
             bytes::Bytes::from_static(b"not a decodable video"),
             None,
+            false,
         )
         .await
         .unwrap();

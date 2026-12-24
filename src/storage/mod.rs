@@ -469,6 +469,42 @@ impl MediaStorage {
         }
         Ok(())
     }
+    /// Storage policy for media that can be regenerated from its original,
+    /// such as thumbnails. In B2-primary mode it never needs a GCS backup.
+    fn for_derivatives(&self) -> Self {
+        let mut storage = self.clone();
+        if storage.mode == WriteMode::B2Primary {
+            storage.gcs_backup_enabled = false;
+        }
+        storage
+    }
+    /// `read_verified` for a derivative. A B2-primary copy that has a write
+    /// record is still checked against it; one without a record is read as is.
+    pub(crate) async fn read_derivative(&self, key: &str) -> Result<Bytes> {
+        self.for_derivatives().read_verified(key).await
+    }
+    /// Store a derivative. In B2-primary mode this writes B2 only and creates
+    /// no GCS write record: the record exists to recover an upload that cannot
+    /// be repeated, and a derivative can simply be generated again. A key that
+    /// already has a record keeps following it, so a write whose outcome is
+    /// still unknown is not issued twice.
+    pub(crate) async fn put_derivative(
+        &self,
+        key: &str,
+        bytes: Bytes,
+        content_type: &str,
+    ) -> Result<WriteResult> {
+        if self.mode == WriteMode::B2Primary && !primary::exists(self, key).await? {
+            let (reference, newly_stored) = self.b2()?.put(key, bytes, content_type, None).await?;
+            return Ok(WriteResult {
+                objects: vec![reference],
+                newly_stored,
+            });
+        }
+        self.for_derivatives()
+            .put(key, bytes, content_type, None)
+            .await
+    }
     pub async fn put(
         &self,
         key: &str,

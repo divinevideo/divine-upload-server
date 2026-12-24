@@ -307,6 +307,8 @@ media backups disabled, success records a verified B2-only completion and
 returns only that immutable reference. Public hash URLs remain
 unchanged. `dual` retains its historical GCS-first policy.
 
+Thumbnails are the exception: see [Thumbnails in `b2_primary` mode](#thumbnails-in-b2_primary-mode).
+
 Admission-record updates retry GCS HTTP 429 responses at most twice with backoff,
 retaining the exact payload and generation precondition. A lost response can be
 confirmed by reading back the exact proposed record. Upload retries with a
@@ -329,10 +331,32 @@ Required configuration is the existing GCS bucket/credentials and
 GCS compatibility must remain enabled. `MEDIA_ORIGINAL_WRITE_ENABLED` remains off;
 its preparation-only API is not used as an upload prerequisite.
 
+### Thumbnails in `b2_primary` mode
+
+A new `<sha256>.jpg` is written to B2 and read back to verify it, and nothing is
+written to GCS: no backup copy and no admission record, whatever
+`MEDIA_GCS_BACKUP_ENABLED` says. A thumbnail can be generated again from its
+video, so it does not need the crash recovery those writes provide. If the B2
+write fails, the image is still served and the next request tries again.
+
+- **Thumbnails that already have an admission record** keep following it. A
+  completed one is served from its recorded B2 version, without needing its GCS
+  copy. One whose write never settled is regenerated and served, not stored.
+- **Uploads that need a thumbnail receipt** (a configured processing outbox)
+  still store and verify both copies, because the receipt names both.
+- **Reads** still look in GCS for an admission record, for the original and for
+  the thumbnail.
+- **Two requests that generate the same thumbnail at once** can each write a B2
+  version. The latest is served, and either is a valid thumbnail.
+
+An older image does not accept a thumbnail that has no GCS copy: it regenerates
+and serves the image on each request that reaches this service. Blossom reads
+stored thumbnails from B2 before calling this service, so few requests do.
+
 ### Disabling GCS media backups in `b2_primary` mode
 
 Set `MEDIA_GCS_BACKUP_ENABLED=false` alongside `MEDIA_WRITE_PROVIDER=b2_primary`
-to store new canonical originals and thumbnails only in B2 without uploading or
+to store new canonical originals only in B2 without uploading or
 verifying GCS media backups. Omission or `true` retains verified GCS backups;
 any other value fails startup. The switch does not change new admissions in
 `gcs`, `dual`, or plain `b2` mode. Switching new admissions back to `gcs` also
@@ -366,11 +390,10 @@ GCS backups without rewriting B2 or treating a completed original as newly
 stored. A completed B2-only thumbnail remains a valid read-only cache hit after
 re-enabling backups or switching new admissions back to GCS: its recorded B2
 version, admitted digest, size and provenance are verified. Completed two-copy
-records also retain pinned primary verification with backups off; with backups
-on, their recorded GCS copy is verified too. An incomplete admission cannot
-fall through to an unpinned cache read. An eligible direct
-video retry can also repair that thumbnail's backup using the existing JPEG
-bytes; a read-only thumbnail request does not issue this repair.
+thumbnail records also retain pinned primary verification, and their GCS copy
+is not read. An incomplete admission cannot fall through to an unpinned cache
+read. A direct video retry repairs a thumbnail's backup only when a processing
+outbox requires a receipt for both copies; a thumbnail request never does.
 
 The v1 admission JSON shape and slot variants remain unchanged. Its opaque
 `attempt` token records B2-only completion as
@@ -432,8 +455,8 @@ This conservative policy also holds a received provider error or a failed read
 of an acknowledged version pending; it does not automatically classify errors
 as safe to reissue. No operator reconciliation command ships in this change.
 Before activation, assign an operator and an authorized reconciliation procedure
-for original and derivative records, including `<hash>.jpg`. A post-issuance
-failure can otherwise keep that key unavailable.
+for original records and for the `<hash>.jpg` records that older releases
+created. A post-issuance failure can otherwise keep that key unavailable.
 
 Direct, mirror and on-demand policy selection checks accepted state before either
 legacy or outbox handling: a validated GCS primary record pins its provider set;
