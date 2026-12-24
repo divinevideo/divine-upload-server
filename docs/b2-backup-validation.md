@@ -8,8 +8,9 @@ require the owning operator's authorization.
 1. With B2-primary admissions and backups enabled, upload a short video directly
    and through a resumable session. Verify identical original bytes, pinned B2
    then GCS references, working playback/transcription, and thumbnail retrieval.
-   The thumbnail must exist in B2 only: no GCS `<sha256>.jpg` and no admission
-   record for that key.
+   Without a coordination database, the thumbnail must exist in B2 only: no GCS
+   `<sha256>.jpg` and no admission record for that key. Confirm that Blossom
+   reads derived media from B2 first (`derived_media_read_primary=b2`).
 2. Disable media backups on the candidate. Upload fresh synthetic content by
    both routes. Verify no canonical GCS media backup is created, while the
    small GCS admission/session records and staging retain their existing role.
@@ -41,8 +42,11 @@ require the owning operator's authorization.
    missing and recover once both settled versions exist, without issuing media
    writes itself. A recorded plain-B2 intent needs only its B2 copy.
 7. Corrupt a candidate derivative's bytes, recorded version, owner or MIME.
-   Cache reads must fail closed, including same-size byte corruption. A different
-   latest B2 version must not change which recorded version is read.
+   For a derivative with an admission record, cache reads must fail closed,
+   including same-size byte corruption, and a different latest B2 version must
+   not change which recorded version is read. A thumbnail without a record has no
+   stored digest: only a length mismatch is detected, and the latest version is
+   served.
 
 The completion marker uses an existing opaque string field, so the old strict
 v1 JSON schema remains readable. That compatibility does not make old images

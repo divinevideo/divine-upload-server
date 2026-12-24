@@ -1344,7 +1344,6 @@ pub(crate) mod tests {
                 &hash,
                 bytes.clone(),
                 None,
-                true,
             )
             .await
             .is_err(),
@@ -1368,7 +1367,6 @@ pub(crate) mod tests {
             &hash,
             bytes.clone(),
             None,
-            true,
         )
         .await
         .unwrap();

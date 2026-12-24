@@ -11,7 +11,7 @@ use tower::ServiceExt;
 const HEADER: &str = "x-divine-video-processing";
 const ORIGINAL: &[u8] = b"synthetic original video bytes";
 
-fn auth_headers() -> HeaderMap {
+pub(crate) fn auth_headers() -> HeaderMap {
     let key = SigningKey::from_bytes(&[7; 32]).unwrap();
     let mut event = NostrEvent {
         id: String::new(),

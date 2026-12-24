@@ -488,13 +488,21 @@ impl MediaStorage {
     /// be repeated, and a derivative can simply be generated again. A key that
     /// already has a record keeps following it, so a write whose outcome is
     /// still unknown is not issued twice.
+    ///
+    /// With a coordination database, an upload may need a receipt naming both
+    /// thumbnail copies. Every writer then keeps using the shared record;
+    /// otherwise an unrecorded copy could conflict with that upload's record
+    /// and leave it unable to finish.
     pub(crate) async fn put_derivative(
         &self,
         key: &str,
         bytes: Bytes,
         content_type: &str,
     ) -> Result<WriteResult> {
-        if self.mode == WriteMode::B2Primary && !primary::exists(self, key).await? {
+        if self.mode != WriteMode::B2Primary || self.coordination_url().await.is_some() {
+            return self.put(key, bytes, content_type, None).await;
+        }
+        if !primary::exists(self, key).await? {
             let (reference, newly_stored) = self.b2()?.put(key, bytes, content_type, None).await?;
             return Ok(WriteResult {
                 objects: vec![reference],

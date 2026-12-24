@@ -1027,7 +1027,6 @@ async fn process_upload(
             &sha256_hash,
             all_bytes.clone(),
             Some(permit.clone()),
-            thumbnail_finalization.is_some(),
         )
         .await
         {
@@ -1365,16 +1364,12 @@ struct StoredThumbnail {
 }
 
 /// Extract or reuse a thumbnail, verifying every recorded destination.
-/// `receipt_required` is set when the upload's outbox contract will check the
-/// thumbnail against the same destinations as the original; that contract
-/// keeps the original's copy policy instead of the derivative one.
 async fn extract_and_upload_thumbnail(
     client: &storage::MediaStorage,
     cdn_base_url: &str,
     hash: &str,
     video_data: Bytes,
     upload_permit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
-    receipt_required: bool,
 ) -> Result<StoredThumbnail> {
     let thumb_path = format!("{}.jpg", hash);
     let bytes = if client.stat(&thumb_path).await?.is_some() {
@@ -1392,13 +1387,9 @@ async fn extract_and_upload_thumbnail(
     };
     let sha256 = hex::encode(Sha256::digest(&bytes));
     let size = bytes.len() as u64;
-    let written = if receipt_required {
-        client.put(&thumb_path, bytes, "image/jpeg", None).await?
-    } else {
-        client
-            .put_derivative(&thumb_path, bytes, "image/jpeg")
-            .await?
-    };
+    let written = client
+        .put_derivative(&thumb_path, bytes, "image/jpeg")
+        .await?;
     Ok(StoredThumbnail {
         url: format!("{}/{}.jpg", cdn_base_url, hash),
         verified: outbox::VerifiedThumbnail {
@@ -3493,7 +3484,6 @@ mod tests {
             "hash",
             bytes::Bytes::from_static(b"not a decodable video"),
             None,
-            false,
         )
         .await
         .unwrap();

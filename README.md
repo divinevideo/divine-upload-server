@@ -339,19 +339,31 @@ written to GCS: no backup copy and no admission record, whatever
 video, so it does not need the crash recovery those writes provide. If the B2
 write fails, the image is still served and the next request tries again.
 
-- **Thumbnails that already have an admission record** keep following it. A
-  completed one is served from its recorded B2 version, without needing its GCS
-  copy. One whose write never settled is regenerated and served, not stored.
-- **Uploads that need a thumbnail receipt** (a configured processing outbox)
-  still store and verify both copies, because the receipt names both.
+This follows the video's accepted policy, not only the configured mode. After
+switching new admissions back to `gcs`, a video with a B2-primary admission
+record still gets a B2-only thumbnail.
+
+**Before deploying,** confirm that Blossom's `derived_media_read_primary` is
+`b2`. It defaults to `gcs`, and Blossom does not fall back from GCS to B2. With
+the default, Blossom never finds these thumbnails in storage and calls this
+service for each one it has not cached.
+
+- **With `COORDINATION_DATABASE_URL` set,** thumbnails keep the admission record
+  and the backup policy of the original. An upload there may need a receipt that
+  names both copies, and all writers must share one record for it to finish.
+- **Thumbnails that already have an admission record** keep following it, but
+  gain no new GCS copy. A completed one is served from its recorded B2 version.
+  One whose B2 write has an unknown outcome is regenerated and served, not
+  stored.
 - **Reads** still look in GCS for an admission record, for the original and for
   the thumbnail.
+- **There is no recorded digest** for a new thumbnail. Reads check its length but
+  cannot detect same-size corruption, and serve the latest B2 version.
 - **Two requests that generate the same thumbnail at once** can each write a B2
   version. The latest is served, and either is a valid thumbnail.
 
-An older image does not accept a thumbnail that has no GCS copy: it regenerates
-and serves the image on each request that reaches this service. Blossom reads
-stored thumbnails from B2 before calling this service, so few requests do.
+An older image with backups enabled does not accept a thumbnail that has no GCS
+copy: it regenerates and serves the image on each request that reaches it.
 
 ### Disabling GCS media backups in `b2_primary` mode
 
@@ -392,8 +404,8 @@ re-enabling backups or switching new admissions back to GCS: its recorded B2
 version, admitted digest, size and provenance are verified. Completed two-copy
 thumbnail records also retain pinned primary verification, and their GCS copy
 is not read. An incomplete admission cannot fall through to an unpinned cache
-read. A direct video retry repairs a thumbnail's backup only when a processing
-outbox requires a receipt for both copies; a thumbnail request never does.
+read. A direct video retry repairs a thumbnail's backup only when a coordination
+database is configured; a read-only thumbnail request never does.
 
 The v1 admission JSON shape and slot variants remain unchanged. Its opaque
 `attempt` token records B2-only completion as
@@ -513,7 +525,8 @@ is not a supported admission rollback. Within that retained state namespace,
 missing or changed B2 bindings fail instead of silently retargeting. Historical
 `b2`/`dual` PostgreSQL sessions still require their old database and processing settings; this path does not convert or migrate them.
 
-These controls serialize this uploader's new-mode writes; they do not add shared
+These controls serialize this uploader's new-mode writes, except thumbnails
+written to B2 without an admission record; they do not add shared
 copy/erasure exclusion or publication approval. Existing Core pre/post-upload
 policy checks and delivery guards remain in force, with their existing race and
 lookup-error limitations. Ordinary upload paths do not currently join the shared
