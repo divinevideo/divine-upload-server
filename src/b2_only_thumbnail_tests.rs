@@ -959,3 +959,57 @@ fn reordered_h264_frames_match_at_one_second_or_need_more_input() {
     let prefix = crate::thumbnail::extract_prefix(&data[..1048576]).unwrap();
     assert_eq!(prefix.data, full.data);
 }
+
+// Run with MAX_UPLOAD_BYTES=1024 to exercise a limit lowered since upload.
+// Keep the environment local to the test process, never mutate it in parallel.
+#[tokio::test]
+async fn unrecorded_original_with_outbox_keeps_thumbnail_limit_and_digest_check() {
+    let Some((f, outbox, _url)) = coordinated().await else {
+        return;
+    };
+    use sha2::Digest;
+    let video = Bytes::from(crate::tests::synthetic_test_video());
+    assert!(video.len() > 1024);
+    let hash = hex::encode(sha2::Sha256::digest(&video));
+    f.providers.lock().unwrap().gcs.insert(
+        hash.clone(),
+        Stored {
+            bytes: video.clone(),
+            mime: "video/mp4".into(),
+            owner: None,
+            generation: 1,
+        },
+    );
+    assert!(outbox.source_objects(&hash).await.unwrap().is_empty());
+    let storage = f.storage.with_mode(WriteMode::Gcs).unwrap();
+    let permit = Arc::new(
+        Arc::new(tokio::sync::Semaphore::new(1))
+            .acquire_owned()
+            .await
+            .unwrap(),
+    );
+    for corrupt in [false, true] {
+        if corrupt {
+            f.providers
+                .lock()
+                .unwrap()
+                .gcs
+                .get_mut(&hash)
+                .unwrap()
+                .bytes = vec![0; video.len()].into();
+        }
+        let result =
+            crate::thumbnail_source::download(&storage, Some(&outbox), &hash, None, &permit).await;
+        if corrupt {
+            assert!(result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("digest mismatch"));
+        } else {
+            assert!(
+                matches!(result.unwrap(), crate::thumbnail_source::Input::Full(bytes) if bytes == video)
+            );
+        }
+    }
+}

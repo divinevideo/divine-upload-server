@@ -167,9 +167,8 @@ pub(super) async fn download(
             let input = read_current(client, &stored, proof, permit).await?;
             match input {
                 Input::Full(bytes) if original && (outbox.is_some() || verified.is_some()) => {
-                    if outbox.is_some() {
-                        resources::check_size(bytes.len() as u64)?;
-                    }
+                    // Existing uncatalogued originals are subject to the synchronous
+                    // thumbnail cap, independent of today's upload limit.
                     check_digest(bytes, hash, permit).await
                 }
                 other => Ok(other),
