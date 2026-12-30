@@ -1004,19 +1004,23 @@ fn is_retryable_busy_status(status: StatusCode) -> bool {
 fn busy_retry_delay(response: &Response, base_delay: Duration) -> Option<Duration> {
     let jitter = Duration::from_millis(rand::random::<u64>() % BUSY_RETRY_JITTER_MS);
     let backoff = base_delay + jitter;
-    if let Some(secs) = response
-        .headers()
-        .get("retry-after")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.trim().parse::<u64>().ok())
-    {
+    let mut max_retry_after: Option<Duration> = None;
+    for header in response.headers().get_all("retry-after") {
+        let secs = header
+            .to_str()
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())?;
         let retry_after = Duration::from_secs(secs);
         if retry_after > MAX_BUSY_RETRY_AFTER {
             return None;
         }
-        return Some(backoff.max(retry_after).min(MAX_BUSY_RETRY_AFTER));
+        max_retry_after = Some(max_retry_after.map_or(retry_after, |prev| prev.max(retry_after)));
     }
-    Some(backoff.min(MAX_BUSY_RETRY_AFTER))
+    let delay = match max_retry_after {
+        Some(retry_after) => backoff.max(retry_after),
+        None => backoff,
+    };
+    Some(delay.min(MAX_BUSY_RETRY_AFTER))
 }
 
 fn require_success(response: &Response) -> Result<()> {
@@ -1497,6 +1501,117 @@ mod signing_tests {
         assert_eq!(error.to_string(), "B2 request failed with HTTP 503");
         assert!(super::super::is_transient_storage_error(&error));
         assert_eq!(seen.lock().unwrap().get("GET").copied(), Some(1));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn read_rejects_unparseable_overflowing_and_conflicting_retry_after_headers() {
+        use axum::{
+            http::{HeaderMap, HeaderValue, StatusCode as AxumStatus},
+            response::IntoResponse,
+        };
+        let cases: Vec<(&str, Vec<&str>)> = vec![
+            ("overflow", vec!["99999999999999999999999"]),
+            ("http-date", vec!["Wed, 30 Dec 2026 06:10:00 GMT"]),
+            ("negative", vec!["-1"]),
+            ("multi-exceeds-cap", vec!["0", "60"]),
+        ];
+        for (name, values) in cases {
+            let values: Vec<String> = values.into_iter().map(str::to_owned).collect();
+            let (endpoint, seen, server) = status_b2_stub(move |_, _| {
+                let mut headers = HeaderMap::new();
+                for v in &values {
+                    headers.append("retry-after", HeaderValue::from_str(v).unwrap());
+                }
+                (AxumStatus::SERVICE_UNAVAILABLE, headers).into_response()
+            })
+            .await;
+            let store = stub_store(endpoint);
+            let reference = store.reference("thumb.jpg", "v1".into());
+
+            let error = store.read(&reference).await.unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "B2 request failed with HTTP 503",
+                "{name}"
+            );
+            assert_eq!(
+                seen.lock().unwrap().get("GET").copied(),
+                Some(1),
+                "case {name} must not ignore Retry-After and retry"
+            );
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn read_retries_503_with_valid_retry_after_zero_and_within_cap() {
+        use axum::{http::StatusCode as AxumStatus, response::IntoResponse};
+        let (endpoint, seen, server) = status_b2_stub(|_, nth| {
+            if nth == 1 {
+                (AxumStatus::SERVICE_UNAVAILABLE, [("retry-after", "0")]).into_response()
+            } else {
+                (
+                    AxumStatus::OK,
+                    [("x-amz-version-id", "v1"), ("content-type", "image/jpeg")],
+                    Bytes::from_static(b"jpeg"),
+                )
+                    .into_response()
+            }
+        })
+        .await;
+        let store = stub_store(endpoint);
+        let reference = store.reference("thumb.jpg", "v1".into());
+
+        let bytes = store.read(&reference).await.unwrap();
+        assert_eq!(bytes, Bytes::from_static(b"jpeg"));
+        assert_eq!(seen.lock().unwrap().get("GET").copied(), Some(2));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn read_caps_mixed_busy_and_transport_retries_at_three_attempts() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = attempts.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let _ = socket.read(&mut buf).await;
+                    let nth = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    match nth {
+                        1 => {
+                            let _ = socket
+                                .write_all(
+                                    b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                                )
+                                .await;
+                        }
+                        2 => {
+                            // Drop connection without answering: transport failure.
+                        }
+                        _ => {
+                            let _ = socket
+                                .write_all(
+                                    b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                                )
+                                .await;
+                        }
+                    }
+                });
+            }
+        });
+        let store = stub_store(endpoint);
+        let reference = store.reference("thumb.jpg", "v1".into());
+
+        let error = store.read(&reference).await.unwrap_err();
+        assert_eq!(error.to_string(), "B2 request failed with HTTP 503");
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
         server.abort();
     }
 

@@ -277,10 +277,14 @@ failure once after 250 ms, capped at three total attempts within the same
 (`stat` and `stat_reference`) are never retried, because their 404 can decide
 that a write happens, and PUT, POST and DELETE requests are never repeated.
 Read-only thumbnail HEAD lookups (source video resolution and thumbnail cache
-lookup) use the same bounded read retry policy; in legacy `b2` mode without an
+lookup) use the same bounded read retry policy. In legacy `b2` mode without an
 admission fence, a thumbnail cache miss returned after a retry serves the
-regenerated JPEG without issuing a PUT. Busy resumable session locks return 503
-with `Retry-After: 5` rather than a server-error verdict.
+regenerated JPEG without issuing a PUT. In `b2_primary` mode, recorded
+thumbnails remain fenced by GCS admission and unrecorded B2-only thumbnails
+without a coordination database intentionally proceed to `b2.put` (which runs
+its own unretried pre-write HEAD and already allows retried derivative writes,
+below). Busy resumable session locks return 503 with `Retry-After: 5` rather
+than a server-error verdict.
 
 On-demand thumbnails in every storage mode use best-effort regeneration and
 return generated JPEG bytes when persistence fails; that response does not claim
@@ -303,9 +307,10 @@ request that reaches this service for it repeats that work, and concurrent
 requests for the same thumbnail each run their own. When B2 reads hang rather
 than fail, each such request can hold its slot for up to a full B2 deadline per
 read. A failed cache lookup still returns 502 in every mode except GCS, which
-regenerates. If downloading the source video fails because at least one
-candidate hit a transient upstream storage error (such as B2 503/429 or a
-transport/timeout failure), `/thumbnail/<hash>` returns 502 instead of 404.
+regenerates. If downloading the source video fails because outbox lookup or at least one
+recorded or fallback source candidate hit a transient upstream storage error
+(such as B2 503/429 or a transport/timeout failure), `/thumbnail/<hash>`
+returns 502 instead of 404.
 Dual mode looks thumbnails up in GCS, so during a B2 outage its stored
 thumbnails fail verification and are regenerated, using thumbnail slots.
 

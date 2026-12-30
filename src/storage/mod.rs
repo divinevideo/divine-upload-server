@@ -47,7 +47,12 @@ fn is_transient_gcs_error(error: &google_cloud_storage::http::Error) -> bool {
         google_cloud_storage::http::Error::Response(response) => {
             response.code == 429 || response.code >= 500
         }
-        _ => true,
+        google_cloud_storage::http::Error::HttpClient(err) => match err.status() {
+            Some(status) => status.as_u16() == 429 || status.is_server_error(),
+            None => true,
+        },
+        google_cloud_storage::http::Error::TokenSource(_) => true,
+        _ => false,
     }
 }
 
@@ -559,6 +564,9 @@ impl MediaStorage {
         key: &str,
         stored: &StoredObject,
     ) -> Result<Bytes> {
+        if stored.reference.key != key {
+            bail!("Stored derivative metadata key mismatch");
+        }
         self.for_derivatives()
             .read_verified_with_stat(key, Some(stored))
             .await

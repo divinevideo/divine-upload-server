@@ -1527,6 +1527,11 @@ async fn read_cached_thumbnail_response(
                 CachedThumbnail::Unreadable
             }
         },
+        // In legacy unfenced `b2` mode, a 404 learned only after retrying HEAD
+        // must not trigger a PUT. In `b2_primary`, recorded thumbnails are
+        // fenced by GCS admission, and unrecorded B2-only thumbnails without a
+        // coordination database still run `b2.put`'s unretried pre-write HEAD
+        // and intentionally permit retried writes (see docs/deployment.md).
         Ok((None, true)) if media_storage.mode == storage::WriteMode::B2 => {
             CachedThumbnail::MissingAfterRetry
         }

@@ -1051,7 +1051,16 @@ async fn transient_b2_503_on_cache_lookup_and_source_reads_recovers_thumbnail() 
     let jpeg = f.request_thumbnail(&hash).await;
 
     assert_eq!(jpeg, expected);
-    assert!(f.providers.lock().unwrap().b2.contains_key(&thumb));
+    let state = f.providers.lock().unwrap();
+    assert!(state.b2.contains_key(&thumb));
+    assert!(
+        state
+            .b2_503_budget
+            .values()
+            .all(|&remaining| remaining == 0),
+        "all injected B2 503 faults (including verification GET) should be exercised: {:?}",
+        state.b2_503_budget
+    );
 }
 
 #[tokio::test]
