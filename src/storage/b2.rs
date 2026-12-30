@@ -1,4 +1,4 @@
-use super::{ObjectRef, StorageProvider, StoredObject};
+use super::{ObjectRef, StorageProvider, StoredObject, TransientStorageError};
 use anyhow::{anyhow, bail, Result};
 use bytes::Bytes;
 use hmac::{Hmac, Mac};
@@ -9,8 +9,25 @@ use time::OffsetDateTime;
 
 /// Pause before retrying a read whose connection failed.
 const READ_RETRY_DELAY: Duration = Duration::from_millis(250);
+/// Backoff delays before retrying a read that B2 rejected with 503 or 429.
+const BUSY_RETRY_DELAYS: [Duration; 2] = if cfg!(test) {
+    [Duration::from_millis(10), Duration::from_millis(20)]
+} else {
+    [Duration::from_millis(250), Duration::from_millis(750)]
+};
+/// Maximum jitter added to busy-retry backoff to avoid synchronized retries.
+const BUSY_RETRY_JITTER_MS: u64 = if cfg!(test) { 5 } else { 150 };
+/// Upper bound for honoring a Retry-After header on a read retry. Longer
+/// windows are returned to the caller instead of stalling request slots.
+const MAX_BUSY_RETRY_AFTER: Duration = Duration::from_secs(2);
 /// Time allowed for response headers, shared by every attempt of a request.
 const RESPONSE_DEADLINE: Duration = Duration::from_secs(120);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RetryPolicy {
+    None,
+    Read,
+}
 
 /// The endpoint is derived from the region. Redirects are disabled so credentials
 /// are never forwarded to a provider-selected host. Secrets are not Debug.
@@ -202,19 +219,48 @@ impl B2Store {
         owner: Option<&str>,
         range: Option<&str>,
     ) -> Result<Response> {
-        // A GET reads bytes that already exist, so one connection failure
-        // that is not a timeout is retried rather than failing the request
-        // (and, while verifying a just-written object, leaving its write
-        // record unfinished). A failed GET always ends in an error, never in
-        // "not found", so retrying one cannot lead to a write. HEAD is not
-        // retried: its 404 can decide that a write happens, and a failed
-        // lookup is sometimes the only thing stopping a second write after
-        // an earlier one whose outcome is unknown. Writes are never repeated.
-        // Both attempts share one response deadline, so a retry never holds
-        // a request longer than a single attempt could.
-        let attempts = if method == Method::GET { 2 } else { 1 };
+        // A GET reads bytes that already exist, so transient 503/429 responses
+        // and one non-timeout connection failure are retried rather than
+        // failing the request (and, while verifying a just-written object,
+        // leaving its write record unfinished). A failed GET always ends in an
+        // error, never in "not found", so retrying one cannot lead to a write.
+        // Generic HEAD is not retried: its 404 can decide that a write happens,
+        // and a failed lookup is sometimes the only thing stopping a second
+        // write after an earlier one whose outcome is unknown. Read-only
+        // callers opt in explicitly via `stat_for_read`. Writes are never
+        // repeated. All attempts share one response deadline, so retries never
+        // hold a request longer than a single attempt could.
+        let policy = if method == Method::GET {
+            RetryPolicy::Read
+        } else {
+            RetryPolicy::None
+        };
+        self.request_with_policy(method, key, query, body, content_type, owner, range, policy)
+            .await
+            .map(|(response, _)| response)
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn request_with_policy(
+        &self,
+        method: Method,
+        key: &str,
+        query: &str,
+        body: Bytes,
+        content_type: Option<&str>,
+        owner: Option<&str>,
+        range: Option<&str>,
+        policy: RetryPolicy,
+    ) -> Result<(Response, bool)> {
+        let max_retries = if policy == RetryPolicy::Read {
+            BUSY_RETRY_DELAYS.len()
+        } else {
+            0
+        };
         let deadline = tokio::time::Instant::now() + RESPONSE_DEADLINE;
-        for attempt in 1..=attempts {
+        let mut transport_retries = 0usize;
+        let mut busy_retries = 0usize;
+        let mut total_retries = 0usize;
+        loop {
             match self
                 .send_signed(
                     method.clone(),
@@ -228,18 +274,57 @@ impl B2Store {
                 )
                 .await?
             {
-                Ok(response) => return Ok(response),
+                Ok(response) => {
+                    if policy == RetryPolicy::Read
+                        && is_retryable_busy_status(response.status())
+                        && busy_retries < BUSY_RETRY_DELAYS.len()
+                        && total_retries < max_retries
+                    {
+                        if let Some(delay) =
+                            busy_retry_delay(&response, BUSY_RETRY_DELAYS[busy_retries])
+                        {
+                            if tokio::time::Instant::now() + delay < deadline {
+                                tracing::warn!(
+                                    method = %method,
+                                    status = response.status().as_u16(),
+                                    attempt = total_retries + 1,
+                                    delay_ms = delay.as_millis() as u64,
+                                    "Retrying B2 read after transient busy status"
+                                );
+                                drop(response);
+                                busy_retries += 1;
+                                total_retries += 1;
+                                tokio::time::sleep(delay).await;
+                                continue;
+                            }
+                        }
+                    }
+                    return Ok((response, total_retries > 0));
+                }
                 Err(error)
-                    if attempt < attempts
+                    if policy == RetryPolicy::Read
+                        && transport_retries < 1
+                        && total_retries < max_retries
                         && !error.is_timeout()
                         && tokio::time::Instant::now() + READ_RETRY_DELAY < deadline =>
                 {
-                    tokio::time::sleep(READ_RETRY_DELAY).await
+                    tracing::warn!(
+                        method = %method,
+                        attempt = total_retries + 1,
+                        delay_ms = READ_RETRY_DELAY.as_millis() as u64,
+                        "Retrying B2 read after transport failure"
+                    );
+                    transport_retries += 1;
+                    total_retries += 1;
+                    tokio::time::sleep(READ_RETRY_DELAY).await;
                 }
                 Err(_) => break,
             }
         }
-        bail!("B2 transport failure; write outcome may require reconciliation")
+        Err(TransientStorageError(
+            "B2 transport failure; write outcome may require reconciliation".into(),
+        )
+        .into())
     }
     /// Sign and send one request. The outer error covers invalid input and
     /// the shared response-header deadline; the inner one is a transport
@@ -327,10 +412,18 @@ impl B2Store {
         // Headers and control requests still have a bounded response wait.
         tokio::time::timeout_at(deadline, req.body(body).send())
             .await
-            .map_err(|_| anyhow!("B2 response headers timed out"))
+            .map_err(|_| TransientStorageError("B2 response headers timed out".into()).into())
     }
     pub async fn stat(&self, key: &str) -> Result<Option<StoredObject>> {
-        self.stat_at(key, None).await
+        self.stat_at(key, None, RetryPolicy::None)
+            .await
+            .map(|(object, _)| object)
+    }
+    /// Read-only HEAD lookup that retries transient B2 503/429 and one
+    /// non-timeout transport failure. Returns `(object, retried)` so callers
+    /// that can subsequently write know whether a 404 came from a retry.
+    pub(super) async fn stat_for_read(&self, key: &str) -> Result<(Option<StoredObject>, bool)> {
+        self.stat_at(key, None, RetryPolicy::Read).await
     }
     pub(super) async fn stat_reference(
         &self,
@@ -340,26 +433,37 @@ impl B2Store {
         if reference.version.as_deref() == Some("null") {
             bail!("Invalid B2 immutable version");
         }
-        self.stat_at(&reference.key, reference.version.as_deref())
-            .await
+        self.stat_at(
+            &reference.key,
+            reference.version.as_deref(),
+            RetryPolicy::None,
+        )
+        .await
+        .map(|(object, _)| object)
     }
     async fn stat_at(
         &self,
         key: &str,
         expected_version: Option<&str>,
-    ) -> Result<Option<StoredObject>> {
-        let response = self
-            .request(
+        policy: RetryPolicy,
+    ) -> Result<(Option<StoredObject>, bool)> {
+        let query = expected_version
+            .map(|v| format!("versionId={}", encode(v)))
+            .unwrap_or_default();
+        let (response, retried) = self
+            .request_with_policy(
                 Method::HEAD,
                 key,
-                expected_version,
+                &query,
                 Bytes::new(),
                 None,
                 None,
+                None,
+                policy,
             )
             .await?;
         if response.status() == StatusCode::NOT_FOUND {
-            return Ok(None);
+            return Ok((None, retried));
         }
         require_success(&response)?;
         if response.status() != StatusCode::OK
@@ -390,13 +494,16 @@ impl B2Store {
             .ok_or_else(|| anyhow!("B2 response omitted content length"))?
             .parse()
             .map_err(|_| anyhow!("B2 response has invalid content length"))?;
-        Ok(Some(StoredObject {
-            reference: self.reference(key, version),
-            size,
-            content_type: header("content-type")
-                .unwrap_or_else(|| "application/octet-stream".into()),
-            owner: header("x-amz-meta-owner"),
-        }))
+        Ok((
+            Some(StoredObject {
+                reference: self.reference(key, version),
+                size,
+                content_type: header("content-type")
+                    .unwrap_or_else(|| "application/octet-stream".into()),
+                owner: header("x-amz-meta-owner"),
+            }),
+            retried,
+        ))
     }
     pub async fn read(&self, reference: &ObjectRef) -> Result<Bytes> {
         self.validate_ref(reference)?;
@@ -621,6 +728,7 @@ impl B2Store {
         } else {
             response
         };
+        require_success(&response)?;
         let headers = response.headers();
         let unique = |name: &str| {
             let mut values = headers.get_all(name).iter();
@@ -886,9 +994,39 @@ impl B2Store {
         self
     }
 }
+fn is_retryable_busy_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE | StatusCode::TOO_MANY_REQUESTS
+    )
+}
+
+fn busy_retry_delay(response: &Response, base_delay: Duration) -> Option<Duration> {
+    let jitter = Duration::from_millis(rand::random::<u64>() % BUSY_RETRY_JITTER_MS);
+    let backoff = base_delay + jitter;
+    if let Some(secs) = response
+        .headers()
+        .get("retry-after")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+    {
+        let retry_after = Duration::from_secs(secs);
+        if retry_after > MAX_BUSY_RETRY_AFTER {
+            return None;
+        }
+        return Some(backoff.max(retry_after).min(MAX_BUSY_RETRY_AFTER));
+    }
+    Some(backoff.min(MAX_BUSY_RETRY_AFTER))
+}
+
 fn require_success(response: &Response) -> Result<()> {
-    if !response.status().is_success() {
-        bail!("B2 request failed with HTTP {}", response.status().as_u16());
+    let status = response.status();
+    if !status.is_success() {
+        let message = format!("B2 request failed with HTTP {}", status.as_u16());
+        if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+            return Err(TransientStorageError(message).into());
+        }
+        bail!("{message}");
     }
     Ok(())
 }
@@ -901,11 +1039,11 @@ fn body_stream(
     futures::stream::try_unfold(response.bytes_stream(), move |mut stream| async move {
         match tokio::time::timeout(stall, stream.next()).await {
             Ok(Some(chunk)) => Ok(Some((
-                chunk.map_err(|_| anyhow!("B2 body read failed"))?,
+                chunk.map_err(|_| TransientStorageError("B2 body read failed".into()))?,
                 stream,
             ))),
             Ok(None) => Ok(None),
-            Err(_) => Err(anyhow!("B2 body stalled")),
+            Err(_) => Err(TransientStorageError("B2 body stalled".into()).into()),
         }
     })
     .boxed()
@@ -1263,6 +1401,205 @@ mod signing_tests {
         );
         // One PUT only: a repeated write could commit a second version whose
         // outcome nobody recorded.
+        assert_eq!(seen.lock().unwrap().get("PUT").copied(), Some(1));
+        server.abort();
+    }
+
+    async fn status_b2_stub<F>(
+        handler: F,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
+        tokio::task::JoinHandle<()>,
+    )
+    where
+        F: Fn(&str, usize) -> axum::response::Response + Send + Sync + 'static,
+    {
+        use axum::Router;
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::<
+            String,
+            usize,
+        >::new()));
+        let counts = seen.clone();
+        let handler = std::sync::Arc::new(handler);
+        let app = Router::new().fallback(move |method: axum::http::Method| {
+            let counts = counts.clone();
+            let handler = handler.clone();
+            async move {
+                let method = method.as_str().to_string();
+                let nth = {
+                    let mut counts = counts.lock().unwrap();
+                    let count = counts.entry(method.clone()).or_default();
+                    *count += 1;
+                    *count
+                };
+                handler(&method, nth)
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (endpoint, seen, server)
+    }
+
+    #[tokio::test]
+    async fn read_retries_transient_503_and_429_and_recovers() {
+        use axum::{http::StatusCode as AxumStatus, response::IntoResponse};
+        let (endpoint, seen, server) = status_b2_stub(|_, nth| match nth {
+            1 => AxumStatus::SERVICE_UNAVAILABLE.into_response(),
+            2 => AxumStatus::TOO_MANY_REQUESTS.into_response(),
+            _ => (
+                AxumStatus::OK,
+                [("x-amz-version-id", "v1"), ("content-type", "image/jpeg")],
+                Bytes::from_static(b"jpeg"),
+            )
+                .into_response(),
+        })
+        .await;
+        let store = stub_store(endpoint);
+        let reference = store.reference("thumb.jpg", "v1".into());
+
+        let bytes = store.read(&reference).await.unwrap();
+
+        assert_eq!(bytes, Bytes::from_static(b"jpeg"));
+        assert_eq!(seen.lock().unwrap().get("GET").copied(), Some(3));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn read_gives_up_after_busy_retries_and_marks_transient() {
+        use axum::{http::StatusCode as AxumStatus, response::IntoResponse};
+        let (endpoint, seen, server) =
+            status_b2_stub(|_, _| AxumStatus::SERVICE_UNAVAILABLE.into_response()).await;
+        let store = stub_store(endpoint);
+        let reference = store.reference("thumb.jpg", "v1".into());
+
+        let error = store.read(&reference).await.unwrap_err();
+
+        assert_eq!(error.to_string(), "B2 request failed with HTTP 503");
+        assert!(super::super::is_transient_storage_error(&error));
+        assert_eq!(seen.lock().unwrap().get("GET").copied(), Some(3));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn read_does_not_retry_503_when_retry_after_exceeds_cap() {
+        use axum::{http::StatusCode as AxumStatus, response::IntoResponse};
+        let (endpoint, seen, server) = status_b2_stub(|_, _| {
+            (AxumStatus::SERVICE_UNAVAILABLE, [("retry-after", "30")]).into_response()
+        })
+        .await;
+        let store = stub_store(endpoint);
+        let reference = store.reference("thumb.jpg", "v1".into());
+
+        let error = store.read(&reference).await.unwrap_err();
+
+        assert_eq!(error.to_string(), "B2 request failed with HTTP 503");
+        assert!(super::super::is_transient_storage_error(&error));
+        assert_eq!(seen.lock().unwrap().get("GET").copied(), Some(1));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn verification_read_retries_503_and_succeeds() {
+        use axum::{http::StatusCode as AxumStatus, response::IntoResponse};
+        let (endpoint, seen, server) = status_b2_stub(|_, nth| {
+            if nth == 1 {
+                AxumStatus::SERVICE_UNAVAILABLE.into_response()
+            } else {
+                (
+                    AxumStatus::OK,
+                    [("x-amz-version-id", "v1"), ("content-type", "image/jpeg")],
+                    Bytes::from_static(b"jpeg"),
+                )
+                    .into_response()
+            }
+        })
+        .await;
+        let store = stub_store(endpoint);
+        let reference = store.reference("thumb.jpg", "v1".into());
+
+        store
+            .verify(&reference, &Bytes::from_static(b"jpeg"))
+            .await
+            .unwrap();
+
+        assert_eq!(seen.lock().unwrap().get("GET").copied(), Some(2));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn stat_for_read_retries_503_while_stat_does_not() {
+        use axum::{http::StatusCode as AxumStatus, response::IntoResponse};
+        // Write-deciding `stat` must never retry HTTP 503.
+        let (endpoint, seen, server) = status_b2_stub(|_, nth| {
+            if nth == 1 {
+                AxumStatus::SERVICE_UNAVAILABLE.into_response()
+            } else {
+                (
+                    AxumStatus::OK,
+                    [
+                        ("x-amz-version-id", "v1"),
+                        ("content-length", "4"),
+                        ("content-type", "image/jpeg"),
+                    ],
+                )
+                    .into_response()
+            }
+        })
+        .await;
+        let store = stub_store(endpoint);
+
+        let error = store.stat("thumb.jpg").await.unwrap_err();
+        assert_eq!(error.to_string(), "B2 request failed with HTTP 503");
+        assert_eq!(seen.lock().unwrap().get("HEAD").copied(), Some(1));
+        server.abort();
+
+        // Read-only `stat_for_read` retries 503 and reports that it retried.
+        let (endpoint, seen, server) = status_b2_stub(|_, nth| {
+            if nth == 1 {
+                AxumStatus::SERVICE_UNAVAILABLE.into_response()
+            } else {
+                (
+                    AxumStatus::OK,
+                    [
+                        ("x-amz-version-id", "v1"),
+                        ("content-length", "4"),
+                        ("content-type", "image/jpeg"),
+                    ],
+                )
+                    .into_response()
+            }
+        })
+        .await;
+        let store = stub_store(endpoint);
+
+        let (stored, retried) = store.stat_for_read("thumb.jpg").await.unwrap();
+        assert!(stored.is_some());
+        assert!(retried);
+        assert_eq!(seen.lock().unwrap().get("HEAD").copied(), Some(2));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn put_is_never_retried_on_503() {
+        use axum::{http::StatusCode as AxumStatus, response::IntoResponse};
+        let (endpoint, seen, server) = status_b2_stub(|method, _| {
+            if method == "PUT" {
+                AxumStatus::SERVICE_UNAVAILABLE.into_response()
+            } else {
+                AxumStatus::NOT_FOUND.into_response()
+            }
+        })
+        .await;
+        let store = stub_store(endpoint);
+
+        let error = store
+            .put("thumb.jpg", Bytes::from_static(b"jpeg"), "image/jpeg", None)
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.to_string(), "B2 request failed with HTTP 503");
         assert_eq!(seen.lock().unwrap().get("PUT").copied(), Some(1));
         server.abort();
     }

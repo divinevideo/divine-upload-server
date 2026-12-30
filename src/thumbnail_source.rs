@@ -4,7 +4,9 @@ use crate::{
     media_source_candidates,
     outbox::ProcessingOutbox,
     resources, run_blocking_with_permit,
-    storage::{MediaStorage, ObjectRef, StoredObject, VerifiedOriginal},
+    storage::{
+        is_transient_storage_error, MediaStorage, ObjectRef, StoredObject, VerifiedOriginal,
+    },
     thumbnail,
 };
 use anyhow::{anyhow, bail, Result};
@@ -19,6 +21,22 @@ pub(super) enum Input {
     Full(Vec<u8>),
     Extracted(thumbnail::ThumbnailResult),
 }
+
+#[derive(Debug)]
+pub(super) enum DownloadError {
+    NotFound(anyhow::Error),
+    TransientStorage(anyhow::Error),
+}
+
+impl std::fmt::Display for DownloadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound(error) | Self::TransientStorage(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for DownloadError {}
 
 /// Only try decoding a self-contained movie index followed by a single
 /// media box extending to EOF. In particular, a late moov, fragmented file
@@ -133,26 +151,39 @@ pub(super) async fn download(
     hash: &str,
     verified: Option<&VerifiedOriginal>,
     permit: &Arc<OwnedSemaphorePermit>,
-) -> Result<Input> {
+) -> std::result::Result<Input, DownloadError> {
     let recorded = match outbox {
-        Some(outbox) => outbox.source_objects(hash).await?,
+        Some(outbox) => outbox
+            .source_objects(hash)
+            .await
+            .map_err(DownloadError::TransientStorage)?,
         None => Vec::new(),
     };
+    let mut saw_transient = false;
+    let mut failures = Vec::new();
     for reference in &recorded {
-        if let Ok(bytes) = read_derivative_input(client, reference).await {
-            resources::check_size(bytes.len() as u64)?;
-            if let Ok(input) = check_digest(bytes, hash, permit).await {
-                return Ok(input);
+        match read_derivative_input(client, reference).await {
+            Ok(bytes) => {
+                resources::check_size(bytes.len() as u64).map_err(DownloadError::NotFound)?;
+                if let Ok(input) = check_digest(bytes, hash, permit).await {
+                    return Ok(input);
+                }
+            }
+            Err(e) => {
+                if is_transient_storage_error(&e) {
+                    saw_transient = true;
+                }
+                failures.push(format!("recorded:{}: {}", reference.key, e));
             }
         }
     }
 
-    let mut failures = Vec::new();
     for object in media_source_candidates(hash) {
         let result = async {
             let stored = client
-                .stat(&object)
+                .stat_for_read(&object)
                 .await?
+                .0
                 .ok_or_else(|| anyhow!("Media source missing"))?;
             // The current version may already have failed its digest check.
             if recorded.contains(&stored.reference) {
@@ -186,12 +217,22 @@ pub(super) async fn download(
                 }
                 return Ok(input);
             }
-            Err(e) => failures.push(format!("{}: {}", object, e)),
+            Err(e) => {
+                if is_transient_storage_error(&e) {
+                    saw_transient = true;
+                }
+                failures.push(format!("{}: {}", object, e));
+            }
         }
     }
-    bail!(
+    let error = anyhow!(
         "No recoverable media source found for {} ({})",
         hash,
         failures.join(" | ")
-    )
+    );
+    if saw_transient {
+        Err(DownloadError::TransientStorage(error))
+    } else {
+        Err(DownloadError::NotFound(error))
+    }
 }

@@ -31,6 +31,8 @@ struct Providers {
     writes: Vec<String>,
     fail_b2_writes: bool,
     source_reads: Vec<(Option<String>, usize)>,
+    b2_heads: Vec<String>,
+    b2_503_budget: HashMap<(String, String), usize>,
     ignore_range: bool,
     throttle: bool,
     fault: Option<&'static str>,
@@ -174,6 +176,18 @@ fn respond(
         return gcs(state, method, &uri, body);
     }
     let key = uri.path().rsplit('/').next().unwrap().to_string();
+    if method == Method::HEAD {
+        state.b2_heads.push(key.clone());
+    }
+    if let Some(remaining) = state
+        .b2_503_budget
+        .get_mut(&(method.as_str().to_string(), key.clone()))
+    {
+        if *remaining > 0 {
+            *remaining -= 1;
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+    }
     if method == Method::PUT {
         if state.fail_b2_writes {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -877,7 +891,7 @@ async fn benchmark_thumbnail_downloads() {
                         .await
                         .map(|r| r.0)
                     }
-                    Err(e) => Err(e),
+                    Err(e) => Err(e.into()),
                 };
                 times[i].push(start.elapsed());
                 match result {
@@ -1012,4 +1026,89 @@ async fn unrecorded_original_with_outbox_keeps_thumbnail_limit_and_digest_check(
             );
         }
     }
+}
+
+#[tokio::test]
+async fn transient_b2_503_on_cache_lookup_and_source_reads_recovers_thumbnail() {
+    let _guard = crate::tests::ADMISSION_TEST_MUTEX.lock().await;
+    let f = Fixture::new().await;
+    let video = changing_mp4(true);
+    let expected = crate::thumbnail::extract_thumbnail(&video).unwrap().data;
+    let hash = f.verified_video(video).await;
+    let thumb = format!("{hash}.jpg");
+    {
+        let mut state = f.providers.lock().unwrap();
+        // Transient 503s on thumbnail HEAD, source HEAD, source prefix GET, and
+        // verification GET after thumbnail PUT.
+        state
+            .b2_503_budget
+            .insert(("HEAD".into(), thumb.clone()), 1);
+        state.b2_503_budget.insert(("HEAD".into(), hash.clone()), 2);
+        state.b2_503_budget.insert(("GET".into(), hash.clone()), 2);
+        state.b2_503_budget.insert(("GET".into(), thumb.clone()), 1);
+    }
+
+    let jpeg = f.request_thumbnail(&hash).await;
+
+    assert_eq!(jpeg, expected);
+    assert!(f.providers.lock().unwrap().b2.contains_key(&thumb));
+}
+
+#[tokio::test]
+async fn persistent_b2_503_on_source_lookup_returns_502_not_404() {
+    let _guard = crate::tests::ADMISSION_TEST_MUTEX.lock().await;
+    let f = Fixture::new().await;
+    let hash = f.verified_video(changing_mp4(true)).await;
+    f.providers
+        .lock()
+        .unwrap()
+        .b2_503_budget
+        .insert(("HEAD".into(), hash.clone()), 10);
+
+    let response = f.response(&hash).await;
+
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+}
+
+#[tokio::test]
+async fn persistent_b2_503_on_source_range_get_returns_502_not_404() {
+    let _guard = crate::tests::ADMISSION_TEST_MUTEX.lock().await;
+    let f = Fixture::new().await;
+    let hash = f.verified_video(changing_mp4(true)).await;
+    f.providers
+        .lock()
+        .unwrap()
+        .b2_503_budget
+        .insert(("GET".into(), hash.clone()), 10);
+
+    let response = f.response(&hash).await;
+
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+}
+
+#[tokio::test]
+async fn missing_video_with_only_404s_still_returns_404() {
+    let _guard = crate::tests::ADMISSION_TEST_MUTEX.lock().await;
+    let f = Fixture::new().await;
+    let hash = "d".repeat(64);
+
+    let response = f.response(&hash).await;
+
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn cached_b2_only_thumbnail_hit_uses_single_head() {
+    let _guard = crate::tests::ADMISSION_TEST_MUTEX.lock().await;
+    let f = Fixture::new().await;
+    let hash = f.verified_video(changing_mp4(true)).await;
+    let expected = f.request_thumbnail(&hash).await;
+    let thumb = format!("{hash}.jpg");
+    f.providers.lock().unwrap().b2_heads.clear();
+
+    let served = f.request_thumbnail(&hash).await;
+
+    assert_eq!(served, expected);
+    let heads = f.providers.lock().unwrap().b2_heads.clone();
+    assert_eq!(heads, vec![thumb]);
 }
