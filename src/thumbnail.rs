@@ -15,6 +15,16 @@ pub const MAX_SYNC_VIDEO_BYTES: usize = 100 * 1024 * 1024;
 /// Extract thumbnail from video bytes using ffmpeg
 /// Returns JPEG image data on success
 pub fn extract_thumbnail(video_data: &[u8]) -> Result<ThumbnailResult> {
+    extract(video_data, false)
+}
+
+/// A prefix may prove the normal one-second result, never that a clip is
+/// short. Even a successful exit can include a concealed decode error.
+pub(crate) fn extract_prefix(video_data: &[u8]) -> Result<ThumbnailResult> {
+    extract(video_data, true)
+}
+
+fn extract(video_data: &[u8], prefix: bool) -> Result<ThumbnailResult> {
     // Skip extraction for very large videos (>100MB) to avoid slowdowns
     if video_data.len() > MAX_SYNC_VIDEO_BYTES {
         return Err(anyhow!("Video too large for sync thumbnail extraction"));
@@ -36,37 +46,16 @@ pub fn extract_thumbnail(video_data: &[u8]) -> Result<ThumbnailResult> {
         .to_str()
         .ok_or_else(|| anyhow!("Invalid temp file path"))?;
 
-    // Try extraction at 1 second mark first (good for most videos)
-    let result = Command::new("ffmpeg")
-        .args([
-            "-y", // Overwrite output
-            "-ss",
-            "1", // Seek to 1 second
-            "-i",
-            video_path, // Input file
-            "-vframes",
-            "1", // Extract 1 frame
-            "-vf",
-            "scale=640:360:force_original_aspect_ratio=decrease", // Scale to max 640x360
-            "-q:v",
-            "2", // High quality JPEG
-            "-f",
-            "image2",   // Force image2 format
-            thumb_path, // Output file
-        ])
-        .output()?;
-
-    // Check if thumbnail was created (file has content)
-    let data = std::fs::read(thumb_path).unwrap_or_default();
-
-    // If first attempt failed or produced empty file, try at 0 seconds
-    // This handles very short videos
-    if data.is_empty() || !result.status.success() {
-        let retry_result = Command::new("ffmpeg")
+    for second in ["1", "0"] {
+        let mut command = Command::new("ffmpeg");
+        if prefix {
+            command.args(["-v", "error", "-xerror", "-err_detect", "explode"]);
+        }
+        let result = command
             .args([
                 "-y",
                 "-ss",
-                "0",
+                second,
                 "-i",
                 video_path,
                 "-vframes",
@@ -80,20 +69,21 @@ pub fn extract_thumbnail(video_data: &[u8]) -> Result<ThumbnailResult> {
                 thumb_path,
             ])
             .output()?;
-
-        if !retry_result.status.success() {
-            let stderr = String::from_utf8_lossy(&retry_result.stderr);
-            return Err(anyhow!("ffmpeg failed: {}", stderr));
+        let data = std::fs::read(thumb_path).unwrap_or_default();
+        if result.status.success() && !data.is_empty() && (!prefix || result.stderr.is_empty()) {
+            return Ok(ThumbnailResult { data });
+        }
+        if prefix {
+            return Err(anyhow!("Need complete video for thumbnail"));
+        }
+        if second == "0" {
+            return Err(anyhow!(
+                "ffmpeg failed or produced no frame: {}",
+                String::from_utf8_lossy(&result.stderr)
+            ));
         }
     }
-
-    // Read the final thumbnail
-    let data = std::fs::read(thumb_path)?;
-    if data.is_empty() {
-        return Err(anyhow!("Empty thumbnail generated"));
-    }
-
-    Ok(ThumbnailResult { data })
+    unreachable!()
 }
 
 /// Check if a content type is a video type that can have thumbnails extracted

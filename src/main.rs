@@ -15,6 +15,7 @@ mod server;
 mod storage;
 mod thumbnail;
 mod thumbnail_auth;
+mod thumbnail_source;
 mod video_processing;
 
 #[cfg(test)]
@@ -1439,8 +1440,11 @@ fn recorded_write_mode(
     }
 }
 
-async fn thumbnail_storage(state: &AppState, hash: &str) -> Result<storage::MediaStorage> {
-    if let Some(primary) = state.media_storage.accepted_primary(hash).await? {
+async fn thumbnail_storage(
+    state: &AppState,
+    hash: &str,
+) -> Result<(storage::MediaStorage, Option<storage::VerifiedOriginal>)> {
+    if let Some(primary) = state.media_storage.thumbnail_primary(hash).await? {
         return Ok(primary);
     }
     let history = match &state.processing_outbox {
@@ -1449,7 +1453,7 @@ async fn thumbnail_storage(state: &AppState, hash: &str) -> Result<storage::Medi
     };
     let objects = history.objects;
     if objects.is_empty() {
-        return state.media_storage.for_recorded_write(hash).await;
+        return Ok((state.media_storage.for_recorded_write(hash).await?, None));
     }
     for object in &objects {
         let valid = match object.provider {
@@ -1462,77 +1466,12 @@ async fn thumbnail_storage(state: &AppState, hash: &str) -> Result<storage::Medi
             return Err(anyhow!("Recorded derivative storage mapping changed"));
         }
     }
-    state.media_storage.with_mode(if history.explicit_primary {
+    let storage = state.media_storage.with_mode(if history.explicit_primary {
         storage::WriteMode::B2Primary
     } else {
         recorded_write_mode(&objects, state.media_storage.mode)
-    })
-}
-
-async fn read_derivative_input(
-    client: &storage::MediaStorage,
-    reference: &storage::ObjectRef,
-) -> Result<Vec<u8>> {
-    let mut stream = client.stream_ref(reference).await?;
-    let mut bytes = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
-        if bytes.len().saturating_add(chunk.len()) > thumbnail::MAX_SYNC_VIDEO_BYTES {
-            return Err(anyhow!("Media requires asynchronous derivative processing"));
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
-}
-
-async fn download_best_available_media_bytes(
-    client: &storage::MediaStorage,
-    outbox: Option<&outbox::ProcessingOutbox>,
-    hash: &str,
-) -> Result<(Vec<u8>, String)> {
-    if let Some(outbox) = outbox {
-        let sources = outbox.source_objects(hash).await?;
-        for reference in sources {
-            if let Ok(bytes) = read_derivative_input(client, &reference).await {
-                resources::check_size(bytes.len() as u64)?;
-                if hex::encode(Sha256::digest(&bytes)) == hash {
-                    return Ok((bytes, reference.key));
-                }
-            }
-        }
-    }
-    let mut failures = Vec::new();
-
-    for object in media_source_candidates(hash) {
-        let result = async {
-            let stored = client
-                .stat(&object)
-                .await?
-                .ok_or_else(|| anyhow!("Media source missing"))?;
-            read_derivative_input(client, &stored.reference).await
-        }
-        .await;
-        match result {
-            Ok(data) => {
-                if object == hash {
-                    return Ok((data.to_vec(), object));
-                }
-
-                warn!(
-                    "Original blob missing for {}, using fallback media source {} for thumbnail generation",
-                    hash, object
-                );
-                return Ok((data.to_vec(), object));
-            }
-            Err(e) => failures.push(format!("{}: {}", object, e)),
-        }
-    }
-
-    Err(anyhow!(
-        "No recoverable media source found for {} ({})",
-        hash,
-        failures.join(" | ")
-    ))
+    })?;
+    Ok((storage, None))
 }
 
 async fn run_blocking_with_permit<P, T, F>(permit: P, work: F) -> Result<(T, P)>
@@ -1753,7 +1692,7 @@ async fn thumbnail_response(
     }
 
     let hash = hash.to_lowercase();
-    let media_storage = match thumbnail_storage(&state, &hash).await {
+    let (media_storage, verified) = match thumbnail_storage(&state, &hash).await {
         Ok(storage) => storage,
         Err(e) => {
             error!(
@@ -1800,10 +1739,13 @@ async fn thumbnail_response(
         }
     }
     // Download the original blob, or fall back to the best available HLS transport stream.
-    let (video_data, source_object) = match download_best_available_media_bytes(
+    let permit = Arc::new(permit);
+    let input = match thumbnail_source::download(
         &media_storage,
         state.processing_outbox.as_ref(),
         &hash,
+        verified.as_ref(),
+        &permit,
     )
     .await
     {
@@ -1813,35 +1755,30 @@ async fn thumbnail_response(
             return thumbnail_not_found();
         }
     };
-
-    if source_object != hash {
-        warn!(
-            "Generating thumbnail for {} from fallback source {}",
-            hash, source_object
-        );
-    }
-
-    // Generate thumbnail off the Tokio async worker pool so synchronous ffmpeg
-    // execution never stalls concurrent uploads or health checks.
-    // Return the permit to the handler on success so it also covers storage.
-    let (thumb_result, _permit) =
-        match run_blocking_with_permit(permit, move || thumbnail::extract_thumbnail(&video_data))
+    let thumb_result = match input {
+        thumbnail_source::Input::Extracted(frame) => frame,
+        thumbnail_source::Input::Full(video_data) => {
+            match run_blocking_with_permit(permit.clone(), move || {
+                thumbnail::extract_thumbnail(&video_data)
+            })
             .await
-        {
-            Ok(result) => result,
-            Err(e) => {
-                error!("Failed to generate thumbnail for {}: {}", hash, e);
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    [(header::CONTENT_TYPE, "application/json")],
-                    Json(ErrorResponse {
-                        error: "Failed to generate thumbnail".to_string(),
-                    })
-                    .into_response(),
-                )
-                    .into_response();
+            {
+                Ok((result, _)) => result,
+                Err(e) => {
+                    error!("Failed to generate thumbnail for {}: {}", hash, e);
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        Json(ErrorResponse {
+                            error: "Failed to generate thumbnail".to_string(),
+                        })
+                        .into_response(),
+                    )
+                        .into_response();
+                }
             }
-        };
+        }
+    };
 
     // Store the thumbnail using the original upload policy, unless an existing
     // copy could not be read and storing could repeat an uncertain write.
@@ -3447,7 +3384,7 @@ mod tests {
                 key: size.to_string(),
                 version: Some("1".into()),
             };
-            let result = super::read_derivative_input(&storage, &reference).await;
+            let result = crate::thumbnail_source::read_derivative_input(&storage, &reference).await;
             if size == 65 {
                 assert_eq!(result.unwrap().len(), 65 * 1024 * 1024);
             } else {

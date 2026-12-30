@@ -2284,7 +2284,11 @@ async fn b2_primary_second_review_thumbnail_outbox_cannot_drop_primary_record_po
     mutable.media_storage = f.storage.with_mode(WriteMode::Gcs).unwrap();
     mutable.processing_outbox = Some(outbox);
     assert_eq!(
-        crate::thumbnail_storage(&state, &hash).await.unwrap().mode,
+        crate::thumbnail_storage(&state, &hash)
+            .await
+            .unwrap()
+            .0
+            .mode,
         WriteMode::B2Primary,
         "outbox history absence is not authority to downgrade a pinned primary"
     );
@@ -2498,7 +2502,7 @@ async fn b2_primary_policy_precedence_matrix_covers_direct_mirror_and_thumbnail(
                             mutable.processing_outbox = outbox;
                             let selected = crate::thumbnail_storage(&state, &hash).await;
                             if binding {
-                                assert_eq!(selected.unwrap().mode, WriteMode::B2Primary);
+                                assert_eq!(selected.unwrap().0.mode, WriteMode::B2Primary);
                             } else {
                                 assert!(selected.is_err());
                             }
@@ -2885,7 +2889,7 @@ async fn b2_primary_fourth_review_pg_only_thumbnail_history_matrix() {
                     let selected = crate::thumbnail_storage(&state, &hash).await;
                     if binding || accepted == WriteMode::Gcs {
                         assert_eq!(
-                            selected.unwrap().mode,
+                            selected.unwrap().0.mode,
                             accepted,
                             "PG-only accepted policy must survive {current:?}/{global}/{binding}"
                         );
@@ -3161,7 +3165,11 @@ async fn b2_primary_fifth_review_merged_legacy_history_is_not_an_explicit_primar
             mutable.media_storage = configured;
             mutable.processing_outbox = global.then(|| outbox.clone());
             assert_eq!(
-                crate::thumbnail_storage(&state, &hash).await.unwrap().mode,
+                crate::thumbnail_storage(&state, &hash)
+                    .await
+                    .unwrap()
+                    .0
+                    .mode,
                 WriteMode::Dual,
                 "merged legacy history must preserve GCS-first ordering under {mode:?}/{global}"
             );
@@ -3215,7 +3223,11 @@ async fn b2_primary_fifth_review_explicit_single_event_keeps_b2_authoritative_or
         mutable.media_storage = configured;
         mutable.processing_outbox = global.then(|| outbox.clone());
         assert_eq!(
-            crate::thumbnail_storage(&state, &hash).await.unwrap().mode,
+            crate::thumbnail_storage(&state, &hash)
+                .await
+                .unwrap()
+                .0
+                .mode,
             WriteMode::B2Primary
         );
     }

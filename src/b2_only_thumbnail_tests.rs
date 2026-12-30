@@ -30,6 +30,10 @@ struct Providers {
     gcs: HashMap<String, Stored>,
     writes: Vec<String>,
     fail_b2_writes: bool,
+    source_reads: Vec<(Option<String>, usize)>,
+    ignore_range: bool,
+    throttle: bool,
+    fault: Option<&'static str>,
 }
 
 struct Fixture {
@@ -138,9 +142,36 @@ async fn origin(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let mut state = state.lock().unwrap();
+    let (response, delay) = {
+        let mut state = state.lock().unwrap();
+        let reads = state.source_reads.len();
+        let response = respond(&mut state, method, uri, headers, body);
+        let delay = if state.throttle && state.source_reads.len() > reads {
+            // Benchmark only: model 5 ms per source GET plus 10 MiB/s.
+            let bytes = state.source_reads.last().unwrap().1;
+            Some(std::time::Duration::from_secs_f64(
+                0.005 + bytes as f64 / 10_485_760.0,
+            ))
+        } else {
+            None
+        };
+        (response, delay)
+    };
+    if let Some(delay) = delay {
+        tokio::time::sleep(delay).await;
+    }
+    response
+}
+
+fn respond(
+    state: &mut Providers,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     if uri.path().contains("/storage/") {
-        return gcs(&mut state, method, &uri, body);
+        return gcs(state, method, &uri, body);
     }
     let key = uri.path().rsplit('/').next().unwrap().to_string();
     if method == Method::PUT {
@@ -162,6 +193,59 @@ async fn origin(
             },
         );
         return ([("x-amz-version-id", "b2-version-1")], "").into_response();
+    }
+    if method == Method::GET && !key.ends_with(".jpg") {
+        let Some(stored) = state.b2.get(&key) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let bytes = stored.bytes.clone();
+        let range = headers.get("range").map(|h| h.to_str().unwrap().to_owned());
+        if let Some(range) = &range {
+            assert_eq!(query(&uri)["versionId"], "b2-version-1");
+            assert!(headers["authorization"]
+                .to_str()
+                .unwrap()
+                .contains(";range;"));
+            if state.fault == Some("denied") {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            if state.fault == Some("unsupported") {
+                state.source_reads.push((Some(range.clone()), 0));
+                return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+            }
+            let ignore_resume =
+                state.fault == Some("ignore_resume") && !range.starts_with("bytes=0-");
+            if !state.ignore_range && !ignore_resume {
+                let (start, end) = range
+                    .strip_prefix("bytes=")
+                    .unwrap()
+                    .split_once('-')
+                    .unwrap();
+                let part =
+                    bytes.slice(start.parse::<usize>().unwrap()..=end.parse::<usize>().unwrap());
+                let mut content_range = format!("bytes {start}-{end}/{}", bytes.len());
+                let mut version = "b2-version-1";
+                let mut body = part;
+                match state.fault {
+                    Some("range") => content_range = "bytes 1-1048576/9999999".into(),
+                    Some("version") if start != "0" => version = "b2-version-2",
+                    Some("short") => body = body.slice(1..),
+                    Some("corrupt") if start != "0" => body = vec![0; body.len()].into(),
+                    _ => {}
+                }
+                state.source_reads.push((Some(range.clone()), body.len()));
+                return (
+                    StatusCode::PARTIAL_CONTENT,
+                    [
+                        ("x-amz-version-id", version.to_owned()),
+                        ("content-range", content_range),
+                    ],
+                    body,
+                )
+                    .into_response();
+            }
+        }
+        state.source_reads.push((range, bytes.len()));
     }
     match state.b2.get(&key) {
         None => StatusCode::NOT_FOUND.into_response(),
@@ -238,16 +322,20 @@ impl Fixture {
         );
     }
 
-    async fn request_thumbnail(&self, hash: &str) -> Bytes {
+    async fn response(&self, hash: &str) -> Response {
         let mut state = crate::tests::test_state(None, 1);
         Arc::get_mut(&mut state).unwrap().media_storage = self.storage.clone();
-        let response = crate::handle_thumbnail_generate(
+        crate::handle_thumbnail_generate(
             State(state),
             axum::extract::Path(hash.into()),
             HeaderMap::new(),
         )
         .await
-        .into_response();
+        .into_response()
+    }
+
+    async fn request_thumbnail(&self, hash: &str) -> Bytes {
+        let response = self.response(hash).await;
         assert_eq!(response.status(), StatusCode::OK);
         axum::body::to_bytes(response.into_body(), 10 * 1024 * 1024)
             .await
@@ -485,4 +573,443 @@ async fn unrecorded_thumbnail_write_returns_its_pinned_b2_version() {
     assert_eq!(written.objects[0].provider, StorageProvider::B2);
     assert_eq!(written.objects[0].key, thumb);
     assert_eq!(written.objects[0].version.as_deref(), Some("b2-version-1"));
+}
+
+fn changing_mp4(fast_start: bool) -> Bytes {
+    let file = tempfile::NamedTempFile::with_suffix(".mp4").unwrap();
+    let mut ffmpeg = std::process::Command::new("ffmpeg");
+    ffmpeg.args([
+        "-y",
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=640x360:rate=24:duration=9",
+        "-c:v",
+        "mpeg4",
+        "-q:v",
+        "3",
+        "-threads",
+        "1",
+    ]);
+    if fast_start {
+        ffmpeg.args(["-movflags", "+faststart"]);
+    }
+    assert!(ffmpeg.arg(file.path()).status().unwrap().success());
+    let data = std::fs::read(file.path()).unwrap();
+    assert!(data.len() > 2 * 1024 * 1024);
+    Bytes::from(data)
+}
+
+impl Fixture {
+    async fn verified_video(&self, bytes: Bytes) -> String {
+        use sha2::Digest;
+        let hash = hex::encode(sha2::Sha256::digest(&bytes));
+        self.storage
+            .put(&hash, bytes, "video/mp4", None)
+            .await
+            .unwrap();
+        self.providers.lock().unwrap().source_reads.clear();
+        hash
+    }
+}
+
+#[tokio::test]
+async fn verified_fast_start_thumbnail_matches_full_jpeg_with_one_prefix() {
+    let _guard = crate::tests::ADMISSION_TEST_MUTEX.lock().await;
+    let f = Fixture::new().await;
+    let video = changing_mp4(true);
+    let hash = f.verified_video(video.clone()).await;
+    let full = crate::thumbnail::extract_thumbnail(&video).unwrap();
+    assert_eq!(f.request_thumbnail(&hash).await, full.data);
+    assert_eq!(
+        f.providers.lock().unwrap().source_reads,
+        [(Some("bytes=0-1048575".into()), 1048576)]
+    );
+}
+
+#[tokio::test]
+async fn late_metadata_and_ignored_range_transfer_one_video() {
+    let _guard = crate::tests::ADMISSION_TEST_MUTEX.lock().await;
+    let video = changing_mp4(false);
+    let full = crate::thumbnail::extract_thumbnail(&video).unwrap();
+    for ignore in [false, true] {
+        let f = Fixture::new().await;
+        let hash = f.verified_video(video.clone()).await;
+        f.providers.lock().unwrap().ignore_range = ignore;
+        assert_eq!(f.request_thumbnail(&hash).await, full.data);
+        let state = f.providers.lock().unwrap();
+        assert_eq!(state.source_reads.len(), if ignore { 1 } else { 2 });
+        assert_eq!(state.source_reads[0].0.as_deref(), Some("bytes=0-1048575"));
+        if !ignore {
+            assert_eq!(
+                state.source_reads[1].0,
+                Some(format!("bytes=1048576-{}", video.len() - 1))
+            );
+        }
+        assert_eq!(
+            state.source_reads.iter().map(|r| r.1).sum::<usize>(),
+            video.len()
+        );
+    }
+}
+
+#[tokio::test]
+async fn short_clip_needs_whole_input_before_zero_second_retry() {
+    let _guard = crate::tests::ADMISSION_TEST_MUTEX.lock().await;
+    let file = tempfile::NamedTempFile::with_suffix(".mp4").unwrap();
+    assert!(std::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=64x64:rate=8:duration=0.5",
+            "-movflags",
+            "+faststart"
+        ])
+        .arg(file.path())
+        .status()
+        .unwrap()
+        .success());
+    // Leave the samples intact and pad the last mdat box past the prefix.
+    let mut video = std::fs::read(file.path()).unwrap();
+    let start = position(&video, b"mdat") - 4;
+    video.resize(3 * 1024 * 1024, 0);
+    let size = (video.len() - start) as u32;
+    video[start..start + 4].copy_from_slice(&size.to_be_bytes());
+    let full = crate::thumbnail::extract_thumbnail(&video).unwrap();
+    let mut f = Fixture::new().await;
+    f.storage = f.storage.clone().with_gcs_backup_enabled(false);
+    let hash = f.verified_video(video.into()).await;
+    assert_eq!(f.request_thumbnail(&hash).await, full.data);
+    assert_eq!(f.providers.lock().unwrap().source_reads.len(), 2);
+}
+
+#[tokio::test]
+async fn rejected_or_inconsistent_ranges_never_produce_a_thumbnail() {
+    let _guard = crate::tests::ADMISSION_TEST_MUTEX.lock().await;
+    let f = Fixture::new().await;
+    let hash = f.verified_video(changing_mp4(false)).await;
+    for fault in ["denied", "range", "short", "version", "corrupt"] {
+        f.providers.lock().unwrap().fault = Some(fault);
+        assert_eq!(
+            f.response(&hash).await.status(),
+            StatusCode::NOT_FOUND,
+            "{fault}"
+        );
+        let mut state = f.providers.lock().unwrap();
+        assert!(!state.b2.contains_key(&format!("{hash}.jpg")));
+        assert!(state
+            .source_reads
+            .drain(..)
+            .all(|(range, _)| range.is_some()));
+    }
+}
+
+#[tokio::test]
+async fn outbox_digest_mismatch_never_retries_the_same_original_unchecked() {
+    let _guard = crate::tests::ADMISSION_TEST_MUTEX.lock().await;
+    let Some((f, outbox, _url)) = coordinated().await else {
+        return;
+    };
+    let mut state = crate::tests::test_state(None, 1);
+    let inner = Arc::get_mut(&mut state).unwrap();
+    inner.media_storage = f.storage.clone();
+    inner.processing_outbox = Some(outbox);
+    let (status, hash) = upload_video(state.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!state
+        .processing_outbox
+        .as_ref()
+        .unwrap()
+        .source_objects(&hash)
+        .await
+        .unwrap()
+        .is_empty());
+    let other = changing_mp4(true);
+    {
+        let mut providers = f.providers.lock().unwrap();
+        let thumb = format!("{hash}.jpg");
+        providers.b2.remove(&thumb);
+        providers.gcs.remove(&thumb);
+        providers.b2.get_mut(&hash).unwrap().bytes = other.clone();
+        providers.gcs.get_mut(&hash).unwrap().bytes = other;
+        providers.source_reads.clear();
+    }
+    let response =
+        crate::handle_thumbnail_generate(State(state), axum::extract::Path(hash), HeaderMap::new())
+            .await
+            .into_response();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let providers = f.providers.lock().unwrap();
+    assert_eq!(providers.source_reads.len(), 1);
+    assert_eq!(providers.source_reads[0].0, None);
+}
+
+#[tokio::test]
+async fn range_refusal_and_ignored_resume_reuse_the_pinned_full_response() {
+    let _guard = crate::tests::ADMISSION_TEST_MUTEX.lock().await;
+    let video = changing_mp4(false);
+    let full = crate::thumbnail::extract_thumbnail(&video).unwrap();
+    for fault in ["unsupported", "ignore_resume"] {
+        let f = Fixture::new().await;
+        let hash = f.verified_video(video.clone()).await;
+        f.providers.lock().unwrap().fault = Some(fault);
+        assert_eq!(f.request_thumbnail(&hash).await, full.data);
+        let state = f.providers.lock().unwrap();
+        assert_eq!(state.source_reads.len(), 2);
+        assert_eq!(
+            state.source_reads[0].1,
+            if fault == "unsupported" { 0 } else { 1048576 }
+        );
+        assert_eq!(state.source_reads[1].1, video.len());
+    }
+}
+
+#[tokio::test]
+async fn unverified_or_changed_sources_do_not_use_ranges() {
+    let _guard = crate::tests::ADMISSION_TEST_MUTEX.lock().await;
+    let video = changing_mp4(true);
+    let f = Fixture::new().await;
+    let hash = f.verified_video(video.clone()).await;
+    let key = f
+        .providers
+        .lock()
+        .unwrap()
+        .gcs
+        .keys()
+        .find(|k| k.starts_with("__resumable/"))
+        .unwrap()
+        .clone();
+    let record = f.providers.lock().unwrap().gcs[&key].bytes.clone();
+    for case in ["digest", "incomplete", "version", "size", "missing"] {
+        {
+            let mut state = f.providers.lock().unwrap();
+            state.b2.remove(&format!("{hash}.jpg"));
+            let mut r: serde_json::Value = serde_json::from_slice(&record).unwrap();
+            match case {
+                "digest" => r["sha256"] = "b".repeat(64).into(),
+                "incomplete" => r["gcs"] = serde_json::json!({"state":"not_issued"}),
+                "version" => r["b2"]["object"]["version"] = "old".into(),
+                "size" => r["size"] = (video.len() + 1).into(),
+                "missing" => {
+                    state.gcs.remove(&key);
+                }
+                _ => unreachable!(),
+            }
+            if let Some(stored) = state.gcs.get_mut(&key) {
+                stored.bytes = serde_json::to_vec(&r).unwrap().into();
+            }
+            state.source_reads.clear();
+        }
+        f.request_thumbnail(&hash).await;
+        assert_eq!(
+            f.providers.lock().unwrap().source_reads,
+            [(None, video.len())],
+            "{case}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn malformed_video_needs_all_bytes_and_never_populates_cache() {
+    let _guard = crate::tests::ADMISSION_TEST_MUTEX.lock().await;
+    let f = Fixture::new().await;
+    let hash = f.verified_video(vec![0; 3 * 1024 * 1024].into()).await;
+    assert_eq!(
+        f.response(&hash).await.status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    let state = f.providers.lock().unwrap();
+    assert_eq!(state.source_reads.len(), 2);
+    assert!(!state.b2.contains_key(&format!("{hash}.jpg")));
+}
+
+/// Paired source lookup through JPEG production. Count every source GET,
+/// including rejected ranges and retries, excluding cache and upload I/O.
+#[tokio::test]
+#[ignore = "paired FFmpeg benchmark, run with --ignored --nocapture"]
+async fn benchmark_thumbnail_downloads() {
+    use crate::thumbnail_source::{download, Input};
+    let permit = Arc::new(
+        Arc::new(tokio::sync::Semaphore::new(1))
+            .acquire_owned()
+            .await
+            .unwrap(),
+    );
+    for layout in ["fast", "late", "ignored", "416"] {
+        let f = Fixture::new().await;
+        let video = changing_mp4(layout != "late");
+        let full = crate::thumbnail::extract_thumbnail(&video).unwrap();
+        let hash = f.verified_video(video.clone()).await;
+        {
+            let mut state = f.providers.lock().unwrap();
+            state.ignore_range = layout == "ignored";
+            state.fault = (layout == "416").then_some("unsupported");
+            state.throttle = std::env::var_os("THUMBNAIL_BENCH_THROTTLE").is_some();
+        }
+        let mut times = [vec![], vec![]];
+        let mut bytes = [0; 2];
+        let mut requests = [0; 2];
+        let mut failed = [0; 2];
+        for pair in 0..20 {
+            for i in [pair % 2, 1 - pair % 2] {
+                let start = std::time::Instant::now();
+                let (storage, proof) = f.storage.thumbnail_primary(&hash).await.unwrap().unwrap();
+                let input = download(
+                    &storage,
+                    None,
+                    &hash,
+                    if i == 0 { None } else { proof.as_ref() },
+                    &permit,
+                )
+                .await;
+                let result = match input {
+                    Ok(Input::Extracted(frame)) => Ok(frame),
+                    Ok(Input::Full(bytes)) => {
+                        crate::run_blocking_with_permit(permit.clone(), move || {
+                            crate::thumbnail::extract_thumbnail(&bytes)
+                        })
+                        .await
+                        .map(|r| r.0)
+                    }
+                    Err(e) => Err(e),
+                };
+                times[i].push(start.elapsed());
+                match result {
+                    Ok(frame) => assert_eq!(frame.data, full.data),
+                    Err(_) => failed[i] += 1,
+                }
+                for (_, len) in f.providers.lock().unwrap().source_reads.drain(..) {
+                    requests[i] += 1;
+                    bytes[i] += len;
+                }
+            }
+        }
+        for i in 0..2 {
+            times[i].sort();
+            println!(
+                "{layout} {} GETs={} bytes={} p50={:?} p95={:?} failed={}/20",
+                ["full", "range"][i],
+                requests[i],
+                bytes[i],
+                times[i][9],
+                times[i][18],
+                failed[i]
+            );
+        }
+        assert_eq!(failed, [0, 0]);
+        assert_eq!(bytes[0], 20 * video.len());
+        assert_eq!(
+            bytes[1],
+            if layout == "fast" {
+                20 * 1048576
+            } else {
+                bytes[0]
+            }
+        );
+    }
+}
+
+#[test]
+fn reordered_h264_frames_match_at_one_second_or_need_more_input() {
+    let file = tempfile::NamedTempFile::with_suffix(".mp4").unwrap();
+    assert!(std::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=640x360:rate=30:duration=7",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=duration=7",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "12",
+            "-threads",
+            "1",
+            "-bf",
+            "3",
+            "-g",
+            "90",
+            "-c:a",
+            "aac",
+            "-movflags",
+            "+faststart",
+        ])
+        .arg(file.path())
+        .status()
+        .unwrap()
+        .success());
+    let data = std::fs::read(file.path()).unwrap();
+    let full = crate::thumbnail::extract_thumbnail(&data).unwrap();
+    assert!(crate::thumbnail::extract_prefix(&data[..64 * 1024]).is_err());
+    assert!(data.len() > 1048576);
+    let prefix = crate::thumbnail::extract_prefix(&data[..1048576]).unwrap();
+    assert_eq!(prefix.data, full.data);
+}
+
+// Run with MAX_UPLOAD_BYTES=1024 to exercise a limit lowered since upload.
+// Keep the environment local to the test process, never mutate it in parallel.
+#[tokio::test]
+async fn unrecorded_original_with_outbox_keeps_thumbnail_limit_and_digest_check() {
+    let Some((f, outbox, _url)) = coordinated().await else {
+        return;
+    };
+    use sha2::Digest;
+    let video = Bytes::from(crate::tests::synthetic_test_video());
+    assert!(video.len() > 1024);
+    let hash = hex::encode(sha2::Sha256::digest(&video));
+    f.providers.lock().unwrap().gcs.insert(
+        hash.clone(),
+        Stored {
+            bytes: video.clone(),
+            mime: "video/mp4".into(),
+            owner: None,
+            generation: 1,
+        },
+    );
+    assert!(outbox.source_objects(&hash).await.unwrap().is_empty());
+    let storage = f.storage.with_mode(WriteMode::Gcs).unwrap();
+    let permit = Arc::new(
+        Arc::new(tokio::sync::Semaphore::new(1))
+            .acquire_owned()
+            .await
+            .unwrap(),
+    );
+    for corrupt in [false, true] {
+        if corrupt {
+            f.providers
+                .lock()
+                .unwrap()
+                .gcs
+                .get_mut(&hash)
+                .unwrap()
+                .bytes = vec![0; video.len()].into();
+        }
+        let result =
+            crate::thumbnail_source::download(&storage, Some(&outbox), &hash, None, &permit).await;
+        if corrupt {
+            assert!(result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("digest mismatch"));
+        } else {
+            assert!(
+                matches!(result.unwrap(), crate::thumbnail_source::Input::Full(bytes) if bytes == video)
+            );
+        }
+    }
 }

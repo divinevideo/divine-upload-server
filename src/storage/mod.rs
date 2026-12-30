@@ -70,6 +70,19 @@ pub struct StoredObject {
     pub content_type: String,
     pub owner: Option<String>,
 }
+/// Evidence from the original upload, never authority to read a superseded
+/// or deleted object. Compare it with the current HEAD before using it.
+pub(crate) struct VerifiedOriginal(StoredObject);
+
+impl VerifiedOriginal {
+    pub(crate) fn matches(&self, current: &StoredObject) -> bool {
+        self.0.reference == current.reference
+            && self.0.size == current.size
+            && self.0.content_type == current.content_type
+            && self.0.owner == current.owner
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct WriteResult {
     pub objects: Vec<ObjectRef>,
@@ -584,6 +597,17 @@ impl MediaStorage {
             bail!("Recorded copy integrity mismatch");
         }
         Ok(())
+    }
+    pub(crate) async fn append_thumbnail_range(
+        &self,
+        original: &VerifiedOriginal,
+        bytes: &mut Vec<u8>,
+        end: usize,
+    ) -> Result<()> {
+        if self.mode != WriteMode::B2Primary {
+            bail!("Thumbnail range requires B2 primary");
+        }
+        self.b2()?.append_range(&original.0, bytes, end).await
     }
     pub async fn stream_ref(
         &self,
