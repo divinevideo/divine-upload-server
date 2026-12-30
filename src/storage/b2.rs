@@ -188,6 +188,20 @@ impl B2Store {
         content_type: Option<&str>,
         owner: Option<&str>,
     ) -> Result<Response> {
+        self.request_with_range(method, key, query, body, content_type, owner, None)
+            .await
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn request_with_range(
+        &self,
+        method: Method,
+        key: &str,
+        query: &str,
+        body: Bytes,
+        content_type: Option<&str>,
+        owner: Option<&str>,
+        range: Option<&str>,
+    ) -> Result<Response> {
         // A GET reads bytes that already exist, so one connection failure
         // that is not a timeout is retried rather than failing the request
         // (and, while verifying a just-written object, leaving its write
@@ -209,6 +223,7 @@ impl B2Store {
                     body.clone(),
                     content_type,
                     owner,
+                    range,
                     deadline,
                 )
                 .await?
@@ -238,6 +253,7 @@ impl B2Store {
         body: Bytes,
         content_type: Option<&str>,
         owner: Option<&str>,
+        range: Option<&str>,
         deadline: tokio::time::Instant,
     ) -> Result<std::result::Result<Response, reqwest::Error>> {
         if key.is_empty() || key.split('/').any(|s| s == "." || s == "..") {
@@ -281,6 +297,9 @@ impl B2Store {
         }
         if let Some(owner) = owner {
             headers.insert("x-amz-meta-owner", owner.into());
+        }
+        if let Some(range) = range {
+            headers.insert("range", range.into());
         }
         let (canonical, signed_headers) =
             canonical_request(method.as_str(), &path, query, &headers, &payload_hash);
@@ -343,7 +362,15 @@ impl B2Store {
             return Ok(None);
         }
         require_success(&response)?;
-        if expected_version.is_some() && response.status() != StatusCode::OK {
+        if response.status() != StatusCode::OK
+            || response.headers().contains_key("content-range")
+            || response
+                .headers()
+                .get_all("x-amz-version-id")
+                .iter()
+                .count()
+                != 1
+        {
             bail!("Invalid B2 metadata status");
         }
         let header = |name: &str| {
@@ -546,6 +573,99 @@ impl B2Store {
         }
         require_success(&response)
     }
+    /// Append exactly the requested interval of one immutable version. A server
+    /// ignoring Range has already sent the full input, even on a resume.
+    pub(super) async fn append_range(
+        &self,
+        object: &StoredObject,
+        bytes: &mut Vec<u8>,
+        end: usize,
+    ) -> Result<()> {
+        use futures::StreamExt;
+        let reference = &object.reference;
+        self.validate_ref(reference)?;
+        let start = bytes.len();
+        let size = usize::try_from(object.size)?;
+        if start >= end || end > size || size > crate::thumbnail::MAX_SYNC_VIDEO_BYTES {
+            bail!("Invalid thumbnail source bounds");
+        }
+        let range = format!("bytes={start}-{}", end - 1);
+        let version = reference
+            .version
+            .as_deref()
+            .ok_or_else(|| anyhow!("Missing B2 version"))?;
+        let response = self
+            .request_with_range(
+                Method::GET,
+                &reference.key,
+                &format!("versionId={}", encode(version)),
+                Bytes::new(),
+                None,
+                None,
+                Some(&range),
+            )
+            .await?;
+        let retry_full = response.status() == StatusCode::RANGE_NOT_SATISFIABLE;
+        let response = if retry_full {
+            // No media body was accepted. Retry without Range, still pinned.
+            drop(response);
+            self.request(
+                Method::GET,
+                &reference.key,
+                Some(version),
+                Bytes::new(),
+                None,
+                None,
+            )
+            .await?
+        } else {
+            response
+        };
+        let headers = response.headers();
+        let unique = |name: &str| {
+            let mut values = headers.get_all(name).iter();
+            let first = values.next()?.to_str().ok()?;
+            values.next().is_none().then_some(first)
+        };
+        if unique("x-amz-version-id") != Some(version)
+            || (headers.contains_key("content-encoding")
+                && unique("content-encoding") != Some("identity"))
+        {
+            bail!("Invalid B2 thumbnail source version or encoding");
+        }
+        let target = match response.status() {
+            StatusCode::OK if !headers.contains_key("content-range") => {
+                bytes.clear();
+                size
+            }
+            StatusCode::PARTIAL_CONTENT if !retry_full => {
+                let expected = format!("bytes {start}-{}/{size}", end - 1);
+                if unique("content-range") != Some(expected.as_str()) {
+                    bail!("B2 thumbnail source range mismatch");
+                }
+                end
+            }
+            _ => bail!("Invalid B2 thumbnail response status {}", response.status()),
+        };
+        if unique("content-length").and_then(|v| v.parse::<usize>().ok())
+            != Some(target - bytes.len())
+        {
+            bail!("Invalid B2 thumbnail response length");
+        }
+        let mut stream = body_stream(response, Duration::from_secs(30));
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            if chunk.len() > target - bytes.len() {
+                bail!("B2 thumbnail source exceeded requested size");
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if bytes.len() != target {
+            bail!("Truncated B2 thumbnail source");
+        }
+        Ok(())
+    }
+
     pub async fn stream(
         &self,
         reference: &ObjectRef,

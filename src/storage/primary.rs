@@ -156,6 +156,34 @@ async fn download_record(
         .await
         .map_err(|_| anyhow!("B2-primary admission read failed"))
 }
+/// Resolve the upload policy even for unfinished admissions. Only a completed
+/// original can also supply evidence for a partial thumbnail read.
+impl MediaStorage {
+    pub(crate) async fn thumbnail_primary(
+        &self,
+        hash: &str,
+    ) -> Result<Option<(Self, Option<VerifiedOriginal>)>> {
+        let Some(state) = read_record(self, hash).await? else {
+            return Ok(None);
+        };
+        let r = state.record;
+        let complete = matches!(r.gcs, Slot::Verified { .. })
+            || (matches!(r.gcs, Slot::NotIssued) && r.b2_only_completed());
+        let verified = match r.b2 {
+            Slot::Verified { object } if complete && r.sha256 == hash => {
+                Some(VerifiedOriginal(StoredObject {
+                    reference: object,
+                    size: r.size,
+                    content_type: r.content_type,
+                    owner: r.owner,
+                }))
+            }
+            _ => None,
+        };
+        Ok(Some((self.with_mode(WriteMode::B2Primary)?, verified)))
+    }
+}
+
 pub(super) async fn exists(storage: &MediaStorage, key: &str) -> Result<bool> {
     Ok(read_record(storage, key).await?.is_some())
 }

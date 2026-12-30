@@ -367,6 +367,28 @@ service for each one it has not cached.
 An older image with backups enabled does not accept a thumbnail that has no GCS
 copy: it regenerates and serves the image on each request that reaches it.
 
+### On-demand thumbnail source reads
+
+On a cache miss, a completed B2-primary upload can supply a JPEG from the
+first 1 MiB of an MP4 of at least 2 MiB. The verified receipt must match the
+requested hash and the current object's bucket, key, version, size and
+metadata. Each GET pins that version. Only movies with the index up front
+and one final media box get a one-second decode attempt on partial input.
+
+Late metadata, unsupported layouts and inconclusive decodes fetch the
+remainder before normal extraction, including any zero-second retry. A full
+response to a range request replaces the prefix. If the server ignores only
+the second range, the transfer costs one extra prefix. Resuming adds one
+GET. Outbox originals still require a full digest check. The existing
+100 MiB synchronous limit and fallback order (original, 720p, 480p) apply.
+
+To compare source lookup through JPEG extraction with full reads, run
+`cargo test benchmark_thumbnail_downloads -- --ignored --nocapture`.
+Set `THUMBNAIL_BENCH_THROTTLE=1` to model a 5 ms delay per source GET and
+10 MiB/s transfer in the local fixture. Counts include all source responses
+and exclude control records, headers and JPEG storage. Compare by layout
+before drawing conclusions about a workload.
+
 ### Disabling GCS media backups in `b2_primary` mode
 
 Set `MEDIA_GCS_BACKUP_ENABLED=false` alongside `MEDIA_WRITE_PROVIDER=b2_primary`
