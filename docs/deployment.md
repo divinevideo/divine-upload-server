@@ -268,13 +268,23 @@ timeouts discard the temporary spool without beginning a provider write.
 B2 control requests have a 120-second total deadline. Object GETs have a
 120-second response-header deadline and a 30-second body stall deadline that
 resets on progress, not a 120-second whole-object download budget. Verification
-of a large object can therefore continue while bytes arrive. A B2 GET whose
-connection fails for a reason other than a timeout is retried once after 250 ms,
-within the same 120-second response deadline as the first attempt. A failed GET
-always ends in an error, never in "not found", so the retry cannot lead to a
-write. HEAD is not retried, because its 404 can decide that a write happens, and
-PUT, POST and DELETE requests are never repeated. Busy resumable
-session locks return 503 with `Retry-After: 5` rather than a server-error verdict.
+of a large object can therefore continue while bytes arrive. A B2 GET retries
+transient HTTP 503 and 429 responses up to twice with bounded backoff (honoring
+`Retry-After` only up to 2 seconds) and retries a non-timeout connection
+failure once after 250 ms, capped at three total attempts within the same
+120-second response deadline. A failed GET always ends in an error, never in
+"not found", so the retry cannot lead to a write. Write-deciding HEAD lookups
+(`stat` and `stat_reference`) are never retried, because their 404 can decide
+that a write happens, and PUT, POST and DELETE requests are never repeated.
+Read-only thumbnail HEAD lookups (source video resolution and thumbnail cache
+lookup) use the same bounded read retry policy. In legacy `b2` mode without an
+admission fence, a thumbnail cache miss returned after a retry serves the
+regenerated JPEG without issuing a PUT. In `b2_primary` mode, recorded
+thumbnails remain fenced by GCS admission and unrecorded B2-only thumbnails
+without a coordination database intentionally proceed to `b2.put` (which runs
+its own unretried pre-write HEAD and already allows retried derivative writes,
+below). Busy resumable session locks return 503 with `Retry-After: 5` rather
+than a server-error verdict.
 
 On-demand thumbnails in every storage mode use best-effort regeneration and
 return generated JPEG bytes when persistence fails; that response does not claim
@@ -297,8 +307,12 @@ request that reaches this service for it repeats that work, and concurrent
 requests for the same thumbnail each run their own. When B2 reads hang rather
 than fail, each such request can hold its slot for up to a full B2 deadline per
 read. A failed cache lookup still returns 502 in every mode except GCS, which
-regenerates. Dual mode looks thumbnails up in GCS, so during a B2 outage its
-stored thumbnails fail verification and are regenerated, using thumbnail slots.
+regenerates. If downloading the source video fails because outbox lookup or at least one
+recorded or fallback source candidate hit a transient upstream storage error
+(such as B2 503/429 or a transport/timeout failure), `/thumbnail/<hash>`
+returns 502 instead of 404.
+Dual mode looks thumbnails up in GCS, so during a B2 outage its stored
+thumbnails fail verification and are regenerated, using thumbnail slots.
 
 Database transport failures terminate the process so its supervisor restarts
 connections and workers. Run the service under a restart supervisor (as in the

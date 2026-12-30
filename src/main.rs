@@ -1492,6 +1492,9 @@ enum CachedThumbnail {
     Respond(Response),
     /// No stored copy exists; generate one and store it.
     Missing,
+    /// No stored copy exists, but the lookup succeeded only after a retry in
+    /// legacy unfenced B2 mode. Generate and serve without storing.
+    MissingAfterRetry,
     /// A stored copy exists but cannot be served. Generate one to serve.
     Unreadable,
 }
@@ -1501,8 +1504,11 @@ async fn read_cached_thumbnail_response(
     thumb_path: &str,
     request_id: &str,
 ) -> CachedThumbnail {
-    match media_storage.stat(thumb_path).await {
-        Ok(Some(_)) => match media_storage.read_derivative(thumb_path).await {
+    match media_storage.stat_for_read(thumb_path).await {
+        Ok((Some(stored), _)) => match media_storage
+            .read_derivative_with_stat(thumb_path, &stored)
+            .await
+        {
             Ok(data) => CachedThumbnail::Respond(
                 (StatusCode::OK, [(header::CONTENT_TYPE, "image/jpeg")], data).into_response(),
             ),
@@ -1521,7 +1527,15 @@ async fn read_cached_thumbnail_response(
                 CachedThumbnail::Unreadable
             }
         },
-        Ok(None) => CachedThumbnail::Missing,
+        // In legacy unfenced `b2` mode, a 404 learned only after retrying HEAD
+        // must not trigger a PUT. In `b2_primary`, recorded thumbnails are
+        // fenced by GCS admission, and unrecorded B2-only thumbnails without a
+        // coordination database still run `b2.put`'s unretried pre-write HEAD
+        // and intentionally permit retried writes (see docs/deployment.md).
+        Ok((None, true)) if media_storage.mode == storage::WriteMode::B2 => {
+            CachedThumbnail::MissingAfterRetry
+        }
+        Ok((None, _)) => CachedThumbnail::Missing,
         Err(e) if media_storage.mode == storage::WriteMode::Gcs => {
             warn!(
                 request_id = %request_id,
@@ -1550,9 +1564,16 @@ async fn read_cached_thumbnail_response(
 /// a stored copy. In B2, dual and B2-primary modes an existing copy that
 /// cannot be read may belong to a write whose outcome is still unknown, and
 /// reads never repair storage, so the regenerated image is served without
-/// being stored rather than risking a second provider write.
+/// being stored rather than risking a second provider write. In legacy B2 mode
+/// without an admission fence, a miss learned only after retrying HEAD also
+/// skips storing so a retried lookup never decides a PUT.
 fn may_store_regenerated(mode: storage::WriteMode, cached: &CachedThumbnail) -> bool {
-    !matches!(cached, CachedThumbnail::Unreadable) || mode == storage::WriteMode::Gcs
+    match cached {
+        CachedThumbnail::Missing => true,
+        CachedThumbnail::MissingAfterRetry => false,
+        CachedThumbnail::Unreadable => mode == storage::WriteMode::Gcs,
+        CachedThumbnail::Respond(_) => false,
+    }
 }
 
 /// Store a generated thumbnail using the original upload policy. A failed
@@ -1750,7 +1771,17 @@ async fn thumbnail_response(
     .await
     {
         Ok(result) => result,
-        Err(e) => {
+        Err(thumbnail_source::DownloadError::TransientStorage(e)) => {
+            error!(
+                request_id = %request_id,
+                hash = %hash,
+                mode = ?media_storage.mode,
+                error = %e,
+                "Transient storage error downloading video for thumbnail; returning 502"
+            );
+            return StatusCode::BAD_GATEWAY.into_response();
+        }
+        Err(thumbnail_source::DownloadError::NotFound(e)) => {
             error!("Failed to download video {}: {}", hash, e);
             return thumbnail_not_found();
         }
@@ -1781,7 +1812,7 @@ async fn thumbnail_response(
     };
 
     // Store the thumbnail using the original upload policy, unless an existing
-    // copy could not be read and storing could repeat an uncertain write.
+    // copy could not be read or a legacy B2 miss required a retry.
     if store {
         store_generated_thumbnail(&media_storage, &thumb_path, &thumb_result.data, &request_id)
             .await;
@@ -1790,7 +1821,7 @@ async fn thumbnail_response(
             request_id = %request_id,
             thumb_path = %thumb_path,
             mode = ?media_storage.mode,
-            "Serving regenerated thumbnail without storing it; the existing copy is unreadable"
+            "Serving regenerated thumbnail without storing it; cache state does not allow a write"
         );
     }
 
@@ -2411,12 +2442,114 @@ mod tests {
             WriteMode::B2Primary,
         ] {
             assert!(may_store_regenerated(mode, &CachedThumbnail::Missing));
+            assert!(!may_store_regenerated(
+                mode,
+                &CachedThumbnail::MissingAfterRetry
+            ));
             assert_eq!(
                 may_store_regenerated(mode, &CachedThumbnail::Unreadable),
                 mode == WriteMode::Gcs,
                 "{mode:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn legacy_b2_retried_cache_miss_serves_regenerated_thumbnail_without_storing() {
+        use axum::{
+            body::Bytes,
+            http::{HeaderMap, Method, Uri},
+            response::IntoResponse,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _guard = ADMISSION_TEST_MUTEX.lock().await;
+        let hash = "e".repeat(64);
+        let thumb_key = format!("{hash}.jpg");
+        let video = Arc::new(synthetic_test_video());
+        let expected_jpeg = crate::thumbnail::extract_thumbnail(&video).unwrap().data;
+        let thumb_heads = Arc::new(AtomicUsize::new(0));
+        let b2_puts = Arc::new(AtomicUsize::new(0));
+
+        let app = Router::new().fallback({
+            let video = video.clone();
+            let thumb_key = thumb_key.clone();
+            let hash = hash.clone();
+            let thumb_heads = thumb_heads.clone();
+            let b2_puts = b2_puts.clone();
+            move |method: Method, uri: Uri| {
+                let video = video.clone();
+                let thumb_key = thumb_key.clone();
+                let hash = hash.clone();
+                let thumb_heads = thumb_heads.clone();
+                let b2_puts = b2_puts.clone();
+                async move {
+                    let key = uri.path().rsplit('/').next().unwrap_or_default();
+                    if method == Method::PUT || method == Method::POST {
+                        b2_puts.fetch_add(1, Ordering::SeqCst);
+                        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                    }
+                    if key == thumb_key && method == Method::HEAD {
+                        if thumb_heads.fetch_add(1, Ordering::SeqCst) == 0 {
+                            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                        }
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
+                    if key == hash {
+                        return (
+                            StatusCode::OK,
+                            [
+                                ("x-amz-version-id", "v1"),
+                                ("content-type", "video/mp4"),
+                                ("content-length", &video.len().to_string()),
+                            ],
+                            if method == Method::HEAD {
+                                Bytes::new()
+                            } else {
+                                Bytes::from(video.as_ref().clone())
+                            },
+                        )
+                            .into_response();
+                    }
+                    StatusCode::NOT_FOUND.into_response()
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let b2 = storage::B2Store::new(
+            "test-bucket".into(),
+            "us-west-004".into(),
+            "key".into(),
+            "secret".into(),
+        )
+        .unwrap()
+        .with_endpoint(endpoint);
+        let mut state = test_state(None, 1);
+        Arc::get_mut(&mut state).unwrap().media_storage =
+            storage::MediaStorage::new(storage::WriteMode::B2, None, String::new(), Some(b2))
+                .unwrap();
+
+        let response = super::handle_thumbnail_generate(
+            State(state),
+            axum::extract::Path(hash),
+            HeaderMap::new(),
+        )
+        .await
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 10 * 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(body, expected_jpeg);
+        assert_eq!(thumb_heads.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            b2_puts.load(Ordering::SeqCst),
+            0,
+            "a retried HEAD miss in legacy B2 mode must not trigger an unfenced PUT"
+        );
+        server.abort();
     }
 
     #[tokio::test]

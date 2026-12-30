@@ -22,6 +22,40 @@ pub use b2::B2Store;
 #[cfg(test)]
 mod b2_primary_tests;
 
+/// Upstream storage availability failure (transient HTTP 429/5xx, transport
+/// failure, header/body timeout) as opposed to object absence, access denial,
+/// or integrity mismatch.
+#[derive(Debug)]
+pub(crate) struct TransientStorageError(pub(crate) String);
+
+impl std::fmt::Display for TransientStorageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TransientStorageError {}
+
+pub(crate) fn is_transient_storage_error(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.is::<TransientStorageError>())
+}
+
+fn is_transient_gcs_error(error: &google_cloud_storage::http::Error) -> bool {
+    match error {
+        google_cloud_storage::http::Error::Response(response) => {
+            response.code == 429 || response.code >= 500
+        }
+        google_cloud_storage::http::Error::HttpClient(err) => match err.status() {
+            Some(status) => status.as_u16() == 429 || status.is_server_error(),
+            None => true,
+        },
+        google_cloud_storage::http::Error::TokenSource(_) => true,
+        _ => false,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum WriteMode {
@@ -274,6 +308,9 @@ impl MediaStorage {
             Err(e) if matches!(&e, google_cloud_storage::http::Error::Response(r) if r.code == 404) => {
                 Ok(None)
             }
+            Err(e) if is_transient_gcs_error(&e) => {
+                Err(TransientStorageError("GCS metadata request failed".into()).into())
+            }
             Err(_) => bail!("GCS metadata request failed"),
         }
     }
@@ -283,34 +320,57 @@ impl MediaStorage {
             WriteMode::B2 | WriteMode::B2Primary => self.b2()?.stat(key).await,
         }
     }
-    pub async fn read(&self, key: &str) -> Result<Bytes> {
-        let object = self
-            .stat(key)
-            .await?
-            .ok_or_else(|| anyhow!("Media object not found"))?;
+    /// Read-only metadata lookup that retries transient B2 503/429 and
+    /// non-timeout connection failures. Returns `(object, retried)` so callers
+    /// that can subsequently write know whether a miss came from a retry.
+    pub(crate) async fn stat_for_read(&self, key: &str) -> Result<(Option<StoredObject>, bool)> {
+        match self.mode {
+            WriteMode::Gcs | WriteMode::Dual => Ok((self.gcs_stat(key).await?, false)),
+            WriteMode::B2 | WriteMode::B2Primary => self.b2()?.stat_for_read(key).await,
+        }
+    }
+    async fn read_stored(&self, object: &StoredObject) -> Result<Bytes> {
         let bytes = self.read_ref(&object.reference).await?;
         if bytes.len() as u64 != object.size {
             bail!("Stored media length mismatch");
         }
         Ok(bytes)
     }
+    pub async fn read(&self, key: &str) -> Result<Bytes> {
+        let object = self
+            .stat(key)
+            .await?
+            .ok_or_else(|| anyhow!("Media object not found"))?;
+        self.read_stored(&object).await
+    }
     /// A dual-mode cache hit is valid only when both authoritative copies
     /// independently contain the same bytes. Reads never repair storage.
+    #[cfg(test)]
     pub async fn read_verified(&self, key: &str) -> Result<Bytes> {
+        self.read_verified_with_stat(key, None).await
+    }
+    async fn read_verified_with_stat(
+        &self,
+        key: &str,
+        stored: Option<&StoredObject>,
+    ) -> Result<Bytes> {
         use futures::StreamExt;
         if self.mode == WriteMode::B2Primary {
             if let Some(bytes) = primary::read_completed_cache(self, key).await? {
                 return Ok(bytes);
             }
         }
-        let bytes = self.read(key).await?;
+        let bytes = match stored {
+            Some(object) => self.read_stored(object).await?,
+            None => self.read(key).await?,
+        };
         if !self.requires_second_copy() {
             return Ok(bytes);
         }
         let backup = if self.mode == WriteMode::B2Primary {
             self.gcs_stat(key).await?
         } else {
-            self.b2()?.stat(key).await?
+            self.b2()?.stat_for_read(key).await?.0
         }
         .ok_or_else(|| anyhow!("Required backup copy missing"))?;
         if backup.size != bytes.len() as u64 {
@@ -384,7 +444,13 @@ impl MediaStorage {
                     )
                     .await
                     .map(Bytes::from)
-                    .map_err(|_| anyhow!("GCS media read failed"))
+                    .map_err(|e| {
+                        if is_transient_gcs_error(&e) {
+                            TransientStorageError("GCS media read failed".into()).into()
+                        } else {
+                            anyhow!("GCS media read failed")
+                        }
+                    })
             }
         }
     }
@@ -493,8 +559,17 @@ impl MediaStorage {
     }
     /// `read_verified` for a derivative. A B2-primary copy that has a write
     /// record is still checked against it; one without a record is read as is.
-    pub(crate) async fn read_derivative(&self, key: &str) -> Result<Bytes> {
-        self.for_derivatives().read_verified(key).await
+    pub(crate) async fn read_derivative_with_stat(
+        &self,
+        key: &str,
+        stored: &StoredObject,
+    ) -> Result<Bytes> {
+        if stored.reference.key != key {
+            bail!("Stored derivative metadata key mismatch");
+        }
+        self.for_derivatives()
+            .read_verified_with_stat(key, Some(stored))
+            .await
     }
     /// Store a derivative. In B2-primary mode this writes B2 only and creates
     /// no GCS write record: the record exists to recover an upload that cannot
@@ -638,9 +713,17 @@ impl MediaStorage {
                         &Range::default(),
                     )
                     .await
-                    .map_err(|_| anyhow!("GCS media stream failed"))?;
+                    .map_err(|e| {
+                        if is_transient_gcs_error(&e) {
+                            TransientStorageError("GCS media stream failed".into()).into()
+                        } else {
+                            anyhow!("GCS media stream failed")
+                        }
+                    })?;
                 Ok(stream
-                    .map(|c| c.map_err(|_| anyhow!("GCS media body failed")))
+                    .map(|c| {
+                        c.map_err(|_| TransientStorageError("GCS media body failed".into()).into())
+                    })
                     .boxed())
             }
         }
