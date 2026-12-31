@@ -1,9 +1,13 @@
 //! Narrow B2-primary admission and receipts in the existing GCS state bucket.
-//! No expiry or automatic takeover: an issued effect without verified receipt
-//! remains pending. These records do not grant policy or erasure authority.
+//! An issued effect without a verified receipt remains pending. Only an upload of
+//! the same bytes settles a B2 write: at once when the attempt itself ended with
+//! a refusal or a failed readback, otherwise after [`ABANDONED_AFTER`]. An issued
+//! GCS backup is never taken over. These records do not grant policy or erasure
+//! authority.
 use super::*;
 use google_cloud_storage::http::objects::upload::Media;
 use rand::RngCore;
+use time::OffsetDateTime;
 use tokio::sync::Mutex;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -36,6 +40,9 @@ struct Record {
 // Only this exact grammar records a verified B2-only completion; old hex tokens
 // and malformed markers conservatively remain incomplete.
 const B2_ONLY_COMPLETE: &str = "b2-only-complete-v1:";
+/// Marks the fence token of an attempt that ended without verifying the B2 copy
+/// it recorded, so that a retry need not wait for the record to look abandoned.
+const READBACK_FAILED: &str = "b2-readback-failed-v1:";
 impl Record {
     fn b2_only_completed(&self) -> bool {
         self.attempt
@@ -52,9 +59,37 @@ impl Record {
 /// without spending wall-clock seconds.
 const CONTROL_RETRY_BASE_MS: u64 = if cfg!(test) { 1 } else { 1000 };
 const CONTROL_RETRY_JITTER_MS: u64 = if cfg!(test) { 2 } else { 250 };
+/// Age at which a record counts as abandoned while its B2 write or readback has
+/// no outcome. B2 write requests are cut off after 120 seconds, and a multipart
+/// upload renews the record every [`RENEW_AFTER`] between them. A readback does
+/// not renew it; one that takes longer can lose its record to another upload.
+const ABANDONED_AFTER: time::Duration = time::Duration::minutes(5);
+const RENEW_AFTER: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 0 } else { 60 });
 struct Versioned {
     generation: i64,
+    /// When GCS stored the record as it was read; not refreshed by `persist`.
+    updated: Option<OffsetDateTime>,
+    /// When this process last read or wrote the record.
+    touched: std::time::Instant,
     record: Record,
+}
+impl Versioned {
+    /// Whether no other attempt can still be working on the B2 copy, so that a
+    /// retry may go on from here.
+    fn b2_is_idle(&self) -> bool {
+        let abandoned = self
+            .updated
+            .is_some_and(|updated| OffsetDateTime::now_utc() - updated >= ABANDONED_AFTER);
+        matches!(self.record.gcs, Slot::NotIssued)
+            && match self.record.b2 {
+                Slot::NotIssued | Slot::Verified { .. } => true,
+                Slot::Acknowledged { .. } => {
+                    abandoned || self.record.attempt.starts_with(READBACK_FAILED)
+                }
+                Slot::Issued => abandoned,
+            }
+    }
 }
 pub(super) struct Admission {
     client: GcsClient,
@@ -73,7 +108,9 @@ async fn read_record(storage: &MediaStorage, key: &str) -> Result<Option<Version
         return Ok(None);
     };
     let name = record_key(key);
-    let Some(generation) = record_generation(client, storage.gcs_bucket(), &name).await? else {
+    let Some((generation, updated)) =
+        record_generation(client, storage.gcs_bucket(), &name).await?
+    else {
         return Ok(None);
     };
     let bytes = download_record(client, storage.gcs_bucket(), &name, generation).await?;
@@ -115,11 +152,17 @@ async fn read_record(storage: &MediaStorage, key: &str) -> Result<Option<Version
     }
     Ok(Some(Versioned {
         generation,
+        updated,
+        touched: std::time::Instant::now(),
         record: old,
     }))
 }
 
-async fn record_generation(client: &GcsClient, bucket: &str, name: &str) -> Result<Option<i64>> {
+async fn record_generation(
+    client: &GcsClient,
+    bucket: &str,
+    name: &str,
+) -> Result<Option<(i64, Option<OffsetDateTime>)>> {
     let metadata = match client
         .get_object(&GetObjectRequest {
             bucket: bucket.into(),
@@ -135,7 +178,7 @@ async fn record_generation(client: &GcsClient, bucket: &str, name: &str) -> Resu
     if metadata.generation <= 0 || !(0..=16384).contains(&metadata.size) {
         bail!("Invalid B2-primary admission record");
     }
-    Ok(Some(metadata.generation))
+    Ok(Some((metadata.generation, metadata.updated)))
 }
 async fn download_record(
     client: &GcsClient,
@@ -216,7 +259,7 @@ impl Admission {
             // Only the exact proposed bytes can establish this actor's transition.
             // An unchanged generation shows it has not committed as of this readback,
             // so the body is downloaded only when the generation moved.
-            if let Ok(Some(generation)) =
+            if let Ok(Some((generation, _))) =
                 record_generation(&self.client, &self.bucket, &self.key).await
             {
                 if generation != state.generation {
@@ -251,6 +294,7 @@ impl Admission {
             retries += 1;
         };
         state.generation = generation;
+        state.touched = std::time::Instant::now();
         state.record = record;
         Ok(())
     }
@@ -283,28 +327,30 @@ impl Admission {
             b2: Slot::NotIssued,
             gcs: Slot::NotIssued,
         };
-        let (generation, stored) = match read_record(storage, key).await? {
+        let stored = match read_record(storage, key).await? {
             Some(value) => {
                 if value.record.size != size || value.record.sha256 != record.sha256 {
                     bail!("B2-primary admission byte identity changed");
                 }
-                (value.generation, value.record)
+                value
             }
             None => {
                 if completed_only {
                     bail!("Primary session receipts missing");
                 }
-                (0, record)
+                Versioned {
+                    generation: 0,
+                    updated: None,
+                    touched: std::time::Instant::now(),
+                    record,
+                }
             }
         };
         let admission = Self {
             client,
             bucket: storage.gcs_bucket().into(),
             key: name,
-            state: Mutex::new(Versioned {
-                generation,
-                record: stored,
-            }),
+            state: Mutex::new(stored),
         };
         {
             let backup_required = storage.requires_second_copy();
@@ -322,27 +368,95 @@ impl Admission {
                 admission.persist(&mut state, record).await?;
             } else if matches!(state.record.b2, Slot::Verified { .. }) && gcs_settled {
                 // Completed receipts are read-only replays, independently verified below.
-            } else if (matches!(state.record.b2, Slot::NotIssued | Slot::Verified { .. })
-                && matches!(state.record.gcs, Slot::NotIssued))
+            } else if state.b2_is_idle()
                 || (matches!(state.record.b2, Slot::Verified { .. })
                     && matches!(state.record.gcs, Slot::Acknowledged { .. }))
             {
-                // Exactly one retry can acquire an unissued backup slot or finish an
+                // Exactly one retry can acquire an unissued slot or finish an
                 // acknowledged one. An older actor's generation fails before it can
                 // issue that effect, and its readback cannot match this attempt's
                 // final receipt.
-                let mut next = state.record.clone();
-                next.attempt = if next.b2_only_completed() {
-                    format!("{B2_ONLY_COMPLETE}{attempt}")
-                } else {
-                    attempt
-                };
-                admission.persist(&mut state, next).await?;
+                admission.fence(&mut state, attempt).await?;
+                if matches!(state.record.b2, Slot::Issued) {
+                    admission
+                        .end_abandoned_b2_write(storage.b2()?, key, &mut state)
+                        .await?;
+                }
+            } else if matches!(state.record.gcs, Slot::NotIssued) {
+                bail!("B2-primary write outcome pending; retry in a few minutes");
             } else {
                 bail!("B2-primary write outcome pending; explicit reconciliation required");
             }
         }
         Ok(admission)
+    }
+    /// Take over the record. Older actors hold a stale generation from here on.
+    async fn fence(&self, state: &mut Versioned, attempt: String) -> Result<()> {
+        let mut next = state.record.clone();
+        next.attempt = if next.b2_only_completed() {
+            format!("{B2_ONLY_COMPLETE}{attempt}")
+        } else {
+            attempt
+        };
+        self.persist(state, next).await
+    }
+    /// Settle an issued write that this attempt has just fenced off.
+    async fn end_abandoned_b2_write(
+        &self,
+        b2: &B2Store,
+        key: &str,
+        state: &mut Versioned,
+    ) -> Result<()> {
+        if let Some(upload_id) = &state.record.multipart_upload_id {
+            b2.abort_multipart(key, upload_id).await?;
+        }
+        tracing::warn!("Taking over an abandoned B2 write");
+        self.release_b2(state).await
+    }
+    /// Let a retry write to B2 again. That retry looks the key up first and
+    /// verifies every byte of a copy it finds, so a write that landed after all
+    /// is kept instead of repeated.
+    async fn release_b2(&self, state: &mut Versioned) -> Result<()> {
+        let mut next = state.record.clone();
+        next.b2 = Slot::NotIssued;
+        next.multipart_upload_id = None;
+        self.persist(state, next).await
+    }
+    /// Release this attempt's issued B2 write, because B2 refused it or its
+    /// multipart upload ended without an object. The caller already reports a
+    /// failure, so an error here only leaves the record pending.
+    pub(super) async fn b2_not_stored(&self) {
+        let mut state = self.state.lock().await;
+        if matches!(state.record.b2, Slot::Issued) {
+            if let Err(error) = self.release_b2(&mut state).await {
+                tracing::warn!(%error, "Failed B2 write stays pending");
+            }
+        }
+    }
+    /// Hand a recorded but unverified B2 copy to the next retry, because this
+    /// attempt is over. As above, an error only leaves the record pending.
+    async fn b2_readback_failed(&self) {
+        let mut state = self.state.lock().await;
+        if matches!(state.record.b2, Slot::Acknowledged { .. }) {
+            let mut next = state.record.clone();
+            next.attempt = format!("{READBACK_FAILED}{}", next.attempt);
+            if let Err(error) = self.persist(&mut state, next).await {
+                tracing::warn!(%error, "Unverified B2 copy stays pending");
+            }
+        }
+    }
+    /// Keep a running multipart upload from looking abandoned.
+    pub(super) async fn renew(&self) {
+        let mut state = self.state.lock().await;
+        if state.touched.elapsed() < RENEW_AFTER {
+            return;
+        }
+        let unchanged = state.record.clone();
+        if let Err(error) = self.persist(&mut state, unchanged).await {
+            // The upload goes on. If another attempt took over, its next request
+            // or its receipt fails.
+            tracing::warn!(%error, "Could not renew the record of a running upload");
+        }
     }
     async fn complete_b2_only(&self) -> Result<bool> {
         let mut state = self.state.lock().await;
@@ -550,6 +664,35 @@ pub(super) async fn read_completed_cache(
     Ok(Some(bytes))
 }
 
+/// Store or verify the B2 copy. The flag says whether it is new to the caller.
+async fn store_primary(
+    storage: &MediaStorage,
+    key: &str,
+    path: &std::path::Path,
+    mime: &str,
+    owner: Option<&str>,
+    admission: &Admission,
+) -> Result<(ObjectRef, bool)> {
+    match admission.slot(StorageProvider::B2).await {
+        Slot::Verified { object } => {
+            verify_stream(storage.stream_ref(&object).await?, path).await?;
+            Ok((object, false))
+        }
+        Slot::Acknowledged { object } => {
+            // An earlier attempt stored this version but never finished reading it
+            // back, so hooks gated on a new store have not run for this upload.
+            verify_stream(storage.stream_ref(&object).await?, path).await?;
+            admission.verified(&object).await?;
+            Ok((object, true))
+        }
+        _ => {
+            storage
+                .b2()?
+                .put_file_admitted(key, path, mime, owner, admission)
+                .await
+        }
+    }
+}
 pub(super) async fn put_file(
     storage: &MediaStorage,
     key: &str,
@@ -592,21 +735,11 @@ pub(super) async fn put_file(
             state.record.b2_only_completed(),
         )
     };
-    let mut newly_stored = false;
-    let primary = match admission.slot(StorageProvider::B2).await {
-        Slot::Verified { object: reference } => {
-            verify_stream(storage.stream_ref(&reference).await?, path).await?;
-            reference
-        }
-        _ => {
-            let (reference, new) = storage
-                .b2()?
-                .put_file_admitted(key, path, &mime, owner.as_deref(), &admission)
-                .await?;
-            newly_stored |= new;
-            reference
-        }
-    };
+    let stored = store_primary(storage, key, path, &mime, owner.as_deref(), &admission).await;
+    if stored.is_err() {
+        admission.b2_readback_failed().await;
+    }
+    let (primary, mut newly_stored) = stored?;
     let winner = storage
         .b2()?
         .stat_reference(&primary)

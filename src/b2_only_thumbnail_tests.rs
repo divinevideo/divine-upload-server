@@ -176,7 +176,7 @@ fn respond(
     let key = uri.path().rsplit('/').next().unwrap().to_string();
     if method == Method::PUT {
         if state.fail_b2_writes {
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
         let mime = headers["content-type"].to_str().unwrap().to_string();
         let owner = headers

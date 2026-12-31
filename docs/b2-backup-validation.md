@@ -34,8 +34,11 @@ require the owning operator's authorization.
 5. Finish an older GCS or dual resumable session whose hash already has a
    completed B2-only record. Completion must verify its staged bytes and repair
    the required missing GCS copy through the primary admission fence. A plain
-   B2 session must complete using only B2. Lost provider acknowledgements with
-   an `issued` slot must remain pending for explicit reconciliation.
+   B2 session must complete using only B2. A lost GCS acknowledgement with an
+   `issued` slot must remain pending for explicit reconciliation. A lost B2
+   acknowledgement must remain pending for five minutes; a later upload of the
+   same bytes must then end a recorded multipart upload and verify or write the
+   copy.
 6. Retry a recorded B2-primary outbox intent with the current backup switch off.
    Originals and any required thumbnail must still satisfy its recorded two-copy
    contract. The bounded reconciler must wait when either required copy is

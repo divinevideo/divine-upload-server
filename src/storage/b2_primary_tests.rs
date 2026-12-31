@@ -241,6 +241,14 @@ async fn mirror_registration_stays_anonymous_with_retained_history() {
         }
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum B2Request {
+    Put,
+    Initiate,
+    Part,
+    Complete,
+    Read,
+}
 #[derive(Default)]
 struct Objects {
     records: std::collections::HashMap<String, (i64, Bytes)>,
@@ -275,15 +283,46 @@ struct Objects {
     null_b2_head: bool,
     wrong_pinned_b2_head: bool,
     fail_b2_write: bool,
+    /// Answers the next request of this kind with the status, storing nothing.
+    b2_error_once: Option<(B2Request, u16)>,
+    /// Answers an abort with the status, leaving the upload as it is.
+    b2_abort_status: Option<u16>,
+    upload_active: bool,
+    aborted_uploads: usize,
+    /// Fails the next admission update that matches.
+    record_error_once: Option<fn(&serde_json::Value) -> bool>,
+    record_written: std::collections::HashMap<String, time::OffsetDateTime>,
+    /// Time that passes with every multipart part.
+    part_takes: std::time::Duration,
+    /// The oldest any record got before it was written again or B2 was asked.
+    oldest_record: time::Duration,
+    record_age_at_complete: time::Duration,
     fail_verified_b2_head_once: bool,
     fail_completion_once: bool,
     lose_completion_ack_once: bool,
     land_stale_completion_before_fence: bool,
     completion_requests: Vec<(i64, Bytes)>,
 }
+impl Objects {
+    fn pass_time(&mut self, elapsed: std::time::Duration) {
+        for written in self.record_written.values_mut() {
+            *written -= elapsed;
+        }
+    }
+    fn record_age(&self) -> time::Duration {
+        let now = time::OffsetDateTime::now_utc();
+        let ages = self.record_written.values().map(|at| now - *at);
+        ages.max().unwrap_or_default()
+    }
+    fn note_record_age(&mut self) {
+        self.oldest_record = self.oldest_record.max(self.record_age());
+    }
+}
 struct Fixture {
     storage: MediaStorage,
     objects: Arc<Mutex<Objects>>,
+    /// A test that holds the write half stops B2 from answering reads.
+    b2_reads: Arc<tokio::sync::RwLock<()>>,
     task: tokio::task::JoinHandle<std::io::Result<()>>,
 }
 impl Drop for Fixture {
@@ -298,6 +337,10 @@ fn metadata(copy: &Copy) -> serde_json::Value {
         .map(|o| serde_json::json!({"owner":o}))
         .unwrap_or(serde_json::json!({}));
     serde_json::json!({"name":"media","bucket":"fixture-gcs","generation":"1","metageneration":"1","selfLink":"test","mediaLink":"test","etag":"test","id":"fixture-gcs/media/1","size":copy.bytes.len().to_string(),"contentType":copy.mime,"metadata":owner})
+}
+fn rfc3339(at: time::OffsetDateTime) -> String {
+    at.format(&time::format_description::well_known::Rfc3339)
+        .unwrap()
 }
 fn admission_record(objects: &Objects) -> &(i64, Bytes) {
     objects
@@ -501,7 +544,16 @@ async fn origin(
                 if expected != current {
                     return error(412);
                 }
+                if f.record_error_once
+                    .take_if(|matches| matches(&value))
+                    .is_some()
+                {
+                    return error(503);
+                }
+                f.note_record_age();
                 f.records.insert(name.clone(), (current + 1, body));
+                f.record_written
+                    .insert(name.clone(), time::OffsetDateTime::now_utc());
                 if completion && f.lose_completion_ack_once {
                     f.lose_completion_ack_once = false;
                     return error(503);
@@ -552,7 +604,7 @@ async fn origin(
                 }
                 return bytes.clone().into_response();
             }
-            return Json(serde_json::json!({"name":name,"bucket":"fixture-gcs","generation":generation.to_string(),"metageneration":"1","selfLink":"test","mediaLink":"test","etag":"test","id":"test","size":bytes.len().to_string()})).into_response();
+            return Json(serde_json::json!({"name":name,"bucket":"fixture-gcs","generation":generation.to_string(),"metageneration":"1","selfLink":"test","mediaLink":"test","etag":"test","id":"test","size":bytes.len().to_string(),"updated":f.record_written.get(&name).map(|at| rfc3339(*at))})).into_response();
         }
         if method == Method::POST {
             if f.fail_gcs {
@@ -589,15 +641,42 @@ async fn origin(
         return StatusCode::FORBIDDEN.into_response();
     }
     let query = uri.query().unwrap_or_default();
+    let request = match (&method, query.contains("uploadId=")) {
+        (&Method::POST, false) => Some(B2Request::Initiate),
+        (&Method::POST, true) => Some(B2Request::Complete),
+        (&Method::PUT, true) => Some(B2Request::Part),
+        (&Method::PUT, false) => Some(B2Request::Put),
+        (&Method::GET, _) => Some(B2Request::Read),
+        _ => None,
+    };
+    f.note_record_age();
+    if let Some((_, status)) = f.b2_error_once.take_if(|(kind, _)| Some(*kind) == request) {
+        return StatusCode::from_u16(status).unwrap().into_response();
+    }
+    if method == Method::DELETE && query.contains("uploadId=") {
+        if let Some(status) = f.b2_abort_status {
+            return StatusCode::from_u16(status).unwrap().into_response();
+        }
+        if !f.upload_active {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        f.upload_active = false;
+        f.aborted_uploads += 1;
+        f.parts.clear();
+        return StatusCode::NO_CONTENT.into_response();
+    }
     if method == Method::POST && query == "uploads=" {
         f.multipart_owner = headers
             .get("x-amz-meta-owner")
             .map(|v| v.to_str().unwrap().into());
         f.multipart_mime = headers["content-type"].to_str().unwrap().into();
+        f.upload_active = true;
         return "<InitiateMultipartUploadResult><UploadId>bounded-upload</UploadId></InitiateMultipartUploadResult>".into_response();
     }
     if method == Method::PUT && query.contains("uploadId=") {
         f.parts.push(body);
+        let elapsed = f.part_takes;
+        f.pass_time(elapsed);
         return ([("etag", "\"part-etag\"")], "").into_response();
     }
     if method == Method::POST && query.contains("uploadId=") {
@@ -612,6 +691,11 @@ async fn origin(
             mime: f.multipart_mime.clone(),
         });
         f.writes.push("b2");
+        f.upload_active = false;
+        f.record_age_at_complete = f.record_age();
+        if f.lose_b2_put_ack {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
         return (
             [("x-amz-version-id", "b2-version-1")],
             "<CompleteMultipartUploadResult><ETag>not-sha</ETag></CompleteMultipartUploadResult>",
@@ -632,7 +716,7 @@ async fn origin(
         });
         f.writes.push("b2");
         if f.lose_b2_put_ack {
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
         return ([("x-amz-version-id", "b2-version-1")], "").into_response();
     }
@@ -694,9 +778,20 @@ async fn origin(
     )
         .into_response()
 }
+async fn wait_for_b2_reads(
+    axum::extract::State(b2_reads): axum::extract::State<Arc<tokio::sync::RwLock<()>>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if request.method() == Method::GET && !request.uri().path().contains("/storage/") {
+        drop(b2_reads.read().await);
+    }
+    next.run(request).await
+}
 impl Fixture {
     async fn new() -> Self {
         let objects = Arc::new(Mutex::new(Objects::default()));
+        let b2_reads = Arc::new(tokio::sync::RwLock::new(()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let task = tokio::spawn(
@@ -705,6 +800,10 @@ impl Fixture {
                 Router::new()
                     .route("/*path", any(origin))
                     .with_state(objects.clone())
+                    .layer(axum::middleware::from_fn_with_state(
+                        b2_reads.clone(),
+                        wait_for_b2_reads,
+                    ))
                     .layer(axum::extract::DefaultBodyLimit::disable()),
             )
             .into_future(),
@@ -729,6 +828,7 @@ impl Fixture {
         Self {
             storage,
             objects,
+            b2_reads,
             task,
         }
     }
@@ -1345,7 +1445,7 @@ async fn b2_primary_can_retry_verified_primary_only_when_backup_was_not_issued()
     );
 }
 #[tokio::test]
-async fn b2_primary_records_actual_ack_before_verification_failure_and_blocks_reissue() {
+async fn b2_primary_records_actual_ack_before_verification_failure_and_never_reissues() {
     let f = Fixture::new().await;
     f.objects.lock().unwrap().corrupt_b2 = true;
     assert!(f
@@ -1361,13 +1461,20 @@ async fn b2_primary_records_actual_ack_before_verification_failure_and_blocks_re
         assert_eq!(value["b2"]["object"]["version"], "b2-version-1");
         assert_eq!(value["gcs"]["state"], "not_issued");
     }
+    assert!(
+        f.storage
+            .put("media", Bytes::from_static(b"original"), "video/mp4", None)
+            .await
+            .is_err(),
+        "a copy that fails verification is never accepted"
+    );
+    assert_eq!(f.objects.lock().unwrap().writes, ["b2"]);
     f.objects.lock().unwrap().corrupt_b2 = false;
-    assert!(f
-        .storage
+    f.storage
         .put("media", Bytes::from_static(b"original"), "video/mp4", None)
         .await
-        .is_err());
-    assert_eq!(f.objects.lock().unwrap().writes, ["b2"]);
+        .unwrap();
+    assert_eq!(f.objects.lock().unwrap().writes, ["b2", "gcs"]);
 }
 #[tokio::test]
 async fn b2_primary_concurrent_first_writers_cannot_rewrite_winner_metadata() {
@@ -3953,3 +4060,6 @@ async fn b2_primary_resumable_without_gcs_backups_finalizes_to_b2_only() {
 
 #[path = "b2_backup_recovery_tests.rs"]
 mod backup_recovery_tests;
+
+#[path = "b2_write_recovery_tests.rs"]
+mod write_recovery_tests;
