@@ -299,7 +299,7 @@ async fn stored_copy_whose_readback_failed_is_verified_by_the_next_upload() {
     let storage = f.storage.clone().with_gcs_backup_enabled(false);
     let put = || storage.put("media", original(), "video/mp4", OWNER);
     for _ in 0..2 {
-        set(&f, |o| o.b2_error_once = Some((B2Request::Read, 503)));
+        set(&f, |o| o.b2_error_once = Some((B2Request::Read, 500)));
         put().await.unwrap_err();
         assert_eq!(record(&f)["b2"]["state"], "acknowledged");
     }
@@ -320,7 +320,7 @@ async fn failed_read_of_a_completed_copy_leaves_its_record_alone() {
     put().await.unwrap();
     let completed = record(&f);
 
-    set(&f, |o| o.b2_error_once = Some((B2Request::Read, 503)));
+    set(&f, |o| o.b2_error_once = Some((B2Request::Read, 500)));
     put().await.unwrap_err();
 
     assert_eq!(record(&f), completed);
