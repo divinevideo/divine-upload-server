@@ -499,8 +499,8 @@ impl MediaStorage {
     /// Store a derivative. In B2-primary mode this writes B2 only and creates
     /// no GCS write record: the record exists to recover an upload that cannot
     /// be repeated, and a derivative can simply be generated again. A key that
-    /// already has a record keeps following it, so a write whose outcome is
-    /// still unknown is not issued twice.
+    /// already has a record keeps following it, so a write that may still be
+    /// running is not issued twice.
     ///
     /// With a coordination database, an upload may need a receipt naming both
     /// thumbnail copies. Every writer then keeps using the shared record;

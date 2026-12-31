@@ -479,6 +479,9 @@ impl B2Store {
                 self.reference(key, version.into())
             }
             Ok(response) => {
+                if let Some(a) = admission.filter(|_| refused(response.status())) {
+                    a.b2_not_stored().await;
+                }
                 require_success(&response)?;
                 unreachable!()
             }
@@ -751,21 +754,23 @@ impl B2Store {
         if let Some(a) = admission {
             a.issued(StorageProvider::B2).await?;
         }
-        let response = self
-            .request_query(
-                Method::POST,
-                key,
-                "uploads=",
-                Bytes::new(),
-                Some(content_type),
-                owner,
-            )
-            .await?;
-        require_success(&response)?;
-        let xml = control_body(response).await?;
-        let upload_id = xml_field(&xml, "UploadId")?;
+        let upload_id = match self.initiate_multipart(key, content_type, owner).await {
+            Ok(id) => id,
+            Err(error) => {
+                // Without its ID no part can reach the upload, so it stays empty.
+                if let Some(a) = admission {
+                    a.b2_not_stored().await;
+                }
+                return Err(error);
+            }
+        };
         if let Some(a) = admission {
-            a.multipart(&upload_id).await?;
+            if let Err(error) = a.multipart(&upload_id).await {
+                if self.abort_multipart(key, &upload_id).await.is_ok() {
+                    a.b2_not_stored().await;
+                }
+                return Err(error);
+            }
         }
         let upload_query = format!("uploadId={}", encode(&upload_id));
         if admission.is_none() {
@@ -776,6 +781,8 @@ impl B2Store {
                 return Err(error);
             }
         }
+        // Whether B2 may have turned the parts into an object.
+        let mut may_be_completed = false;
         let result = async {
             let mut file = tokio::fs::File::open(path).await?;
             let mut parts = String::from("<CompleteMultipartUpload>");
@@ -796,8 +803,9 @@ impl B2Store {
                 }
                 part.truncate(length);
                 total += length as u64;
-                if admission.is_none() {
-                    self.track(key, &upload_id, false).await?;
+                match admission {
+                    Some(a) => a.renew().await,
+                    None => self.track(key, &upload_id, false).await?,
                 }
                 let query = format!("partNumber={number}&{upload_query}");
                 let response = self
@@ -820,7 +828,10 @@ impl B2Store {
                 bail!("Upload source changed while reading");
             }
             parts.push_str("</CompleteMultipartUpload>");
-            let response = self
+            if let Some(a) = admission {
+                a.renew().await;
+            }
+            let completion = self
                 .request_query(
                     Method::POST,
                     key,
@@ -829,7 +840,9 @@ impl B2Store {
                     Some("application/xml"),
                     None,
                 )
-                .await?;
+                .await;
+            may_be_completed = !matches!(&completion, Ok(r) if refused(r.status()));
+            let response = completion?;
             require_success(&response)?;
             let version = response
                 .headers()
@@ -863,28 +876,66 @@ impl B2Store {
         .await;
         if result.is_err() {
             // Aborting an already-completed upload cannot remove the resulting
-            // object version. A later intent reconciliation verifies that object.
-            if let Ok(response) = self
-                .request_query(Method::DELETE, key, &upload_query, Bytes::new(), None, None)
-                .await
-            {
-                if admission.is_none()
-                    && (response.status().is_success()
-                        || response.status() == StatusCode::NOT_FOUND)
-                {
+            // object version. A retry or a later intent reconciliation verifies it.
+            let aborted = self.abort_multipart(key, &upload_id).await.is_ok();
+            match admission {
+                Some(a) if aborted && !may_be_completed => a.b2_not_stored().await,
+                None if aborted => {
                     let _ = self.track(key, &upload_id, true).await;
                 }
+                _ => {}
             }
         } else if admission.is_none() {
             self.track(key, &upload_id, true).await?;
         }
         result
     }
+    async fn initiate_multipart(
+        &self,
+        key: &str,
+        content_type: &str,
+        owner: Option<&str>,
+    ) -> Result<String> {
+        let response = self
+            .request_query(
+                Method::POST,
+                key,
+                "uploads=",
+                Bytes::new(),
+                Some(content_type),
+                owner,
+            )
+            .await?;
+        require_success(&response)?;
+        xml_field(&control_body(response).await?, "UploadId")
+    }
+    /// End a multipart upload and drop its parts. `Ok` means it can no longer
+    /// become an object, either because of this call or because it had ended
+    /// before: S3 reports that as 404, and B2's native API as 400.
+    pub(super) async fn abort_multipart(&self, key: &str, upload_id: &str) -> Result<()> {
+        let query = format!("uploadId={}", encode(upload_id));
+        let response = self
+            .request_query(Method::DELETE, key, &query, Bytes::new(), None, None)
+            .await?;
+        if matches!(
+            response.status(),
+            StatusCode::NOT_FOUND | StatusCode::BAD_REQUEST
+        ) {
+            return Ok(());
+        }
+        require_success(&response)
+    }
     #[cfg(test)]
     pub(crate) fn with_endpoint(mut self, endpoint: String) -> Self {
         self.endpoint = endpoint;
         self
     }
+}
+/// Whether this answer means B2 turned the write away. Other errors, such as a
+/// 500 or a timeout, can hide a write that landed or still will.
+fn refused(status: StatusCode) -> bool {
+    status == StatusCode::SERVICE_UNAVAILABLE
+        || (status.is_client_error() && status != StatusCode::REQUEST_TIMEOUT)
 }
 fn require_success(response: &Response) -> Result<()> {
     if !response.status().is_success() {
